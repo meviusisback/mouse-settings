@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -16,11 +17,11 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color accent: Color.accent
+  readonly property color accent: Commons.Color.accent
 
   property var status: ({
     devices: [],
@@ -484,7 +485,7 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 text: Model.formatSpeed(root.status.sensitivity)
-                color: Color.accent
+                color: Commons.Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -647,7 +648,7 @@ Panel {
               Item { Layout.fillWidth: true }
               Text {
                 text: Model.formatScrollSpeed(root.status.scroll_factor)
-                color: Color.accent
+                color: Commons.Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -924,7 +925,7 @@ Panel {
 
               Text {
                 text: "󰛤"
-                color: Color.accent
+                color: Commons.Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
                 Layout.alignment: Qt.AlignVCenter
@@ -1005,7 +1006,7 @@ Panel {
 
         Text {
           text: root.isSaving ? "Saving…" : (root.lastActionNote ? "✓ " + root.lastActionNote : "Live in Hyprland")
-          color: root.isSaving ? Color.accent : root.dim
+          color: root.isSaving ? Commons.Color.accent : root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           Layout.alignment: Qt.AlignVCenter
