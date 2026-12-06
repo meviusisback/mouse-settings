@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,35 +76,123 @@ def file_lock():
     except Exception:
         yield
 
-def safe_atomic_write(target_path: Path, content: str) -> bool:
+class SafeWriteError(Exception):
+    """Raised when a tracked config file cannot be read or written safely."""
+
+    def __init__(self, target_path: Path, message: str):
+        super().__init__(f"{target_path}: {message}")
+        self.target_path = target_path
+        self.message = message
+
+
+def read_existing_file(target_path: Path, default_content: str = "") -> str:
     """
-    Safely writes content to target_path atomically on POSIX.
-    - Prevents symlink attacks: if target_path is a symlink, unlinks the symlink itself
-      so the target file is never clobbered.
-    - Writes to a temporary file in the same directory, flushes, fsyncs, and os.replace().
+    Reads the current content of target_path safely.
+
+    - A missing file yields the given default (first-run bootstrap).
+    - Anything unreadable, non-regular or non-UTF-8 raises SafeWriteError so
+      the caller aborts instead of falling back to empty content and
+      overwriting a real configuration.
     """
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        if target_path.is_symlink():
-            target_path.unlink()
+        st = os.stat(target_path)  # follows symlinks: the link target is the real file
+    except FileNotFoundError:
+        return default_content
+    except OSError as e:
+        raise SafeWriteError(target_path, f"cannot stat existing file ({e.strerror or e})") from e
 
+    if not stat.S_ISREG(st.st_mode):
+        raise SafeWriteError(target_path, "existing path is not a regular file")
+
+    try:
+        return target_path.read_text(encoding="utf-8")
+    except PermissionError as e:
+        raise SafeWriteError(target_path, "permission denied reading existing file") from e
+    except UnicodeDecodeError as e:
+        raise SafeWriteError(target_path, "existing file is not valid UTF-8 text") from e
+    except OSError as e:
+        raise SafeWriteError(target_path, f"I/O error reading existing file ({e.strerror or e})") from e
+
+
+def safe_atomic_write(target_path: Path, content: str) -> bool:
+    """
+    Safely writes content to target_path atomically on POSIX, preserving
+    linked configuration and file metadata.
+
+    - The file is only replaced once the new content is fully written, flushed
+      and fsynced to a temporary file in the same directory: the live path is
+      never unlinked before the replacement exists.
+    - If target_path is a symlink (dotfile manager, stow, chezmoi), the symlink
+      is preserved: the replacement is written to the link's resolved target,
+      so the tracked path keeps pointing at the same file.
+    - Mode and ownership of the existing file (or its symlink target) are
+      copied onto the replacement, so tighter modes are never widened to 0644.
+    - Any failure leaves the previous config unchanged and readable at the
+      live path.
+
+    Raises SafeWriteError if the existing file cannot be read safely.
+    Returns True on success, False if the replacement could not be written.
+    """
+    # Read BEFORE anything is replaced; abort the save on any read failure.
+    original_content = read_existing_file(target_path)
+
+    # The write destination: resolve symlinks so a tracked link survives and
+    # still points at the same target afterwards.
+    try:
+        write_path = Path(os.path.realpath(target_path))
+        tmp_dir = write_path.parent
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    # Metadata to preserve (mode/ownership) from the file that gets replaced.
+    try:
+        st = os.stat(write_path)
+        existing_mode = stat.S_IMODE(st.st_mode)
+        existing_uid = st.st_uid
+        existing_gid = st.st_gid
+    except OSError:
+        existing_mode = None
+        existing_uid = None
+        existing_gid = None
+
+    fd = None
+    tmp_path = None
+    try:
         fd, tmp_path = tempfile.mkstemp(
-            dir=str(target_path.parent),
-            prefix=f"{target_path.name}.",
+            dir=str(tmp_dir),
+            prefix=f"{write_path.name}.",
             suffix=".tmp"
         )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None  # fd is now owned by the file object
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        if existing_uid is not None and os.geteuid() == 0:
+            os.chown(tmp_path, existing_uid, existing_gid)
+        # fsync the directory so the rename is durable too
+        dir_fd = os.open(str(tmp_dir), os.O_RDONLY)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, str(target_path))
-            return True
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            return False
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        os.replace(tmp_path, str(write_path))
+        tmp_path = None  # consumed by os.replace
+        return True
     except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return False
 
 def validate_float(val, default: float, min_val: float, max_val: float) -> float:
@@ -425,14 +514,9 @@ def persist_to_input_lua(settings) -> bool:
     """
     Safely updates or appends settings inside ~/.config/hypr/input.lua using atomic write.
     Returns True if file content changed, False otherwise.
+    Raises SafeWriteError if the existing file cannot be read safely.
     """
-    if not INPUT_LUA_PATH.exists():
-        original_content = "-- User input overrides\n"
-    else:
-        try:
-            original_content = INPUT_LUA_PATH.read_text(encoding="utf-8")
-        except Exception:
-            original_content = ""
+    original_content = read_existing_file(INPUT_LUA_PATH, "-- User input overrides\n")
 
     sensitivity = validate_float(settings.get("sensitivity"), 0.0, -1.0, 1.0)
     accel = validate_accel_profile(settings.get("accel_profile", "adaptive"))
@@ -484,14 +568,9 @@ def persist_to_bindings_lua(mappings) -> bool:
     """
     Safely updates button mappings in ~/.config/hypr/bindings.lua using atomic write.
     Returns True if file content changed, False otherwise.
+    Raises SafeWriteError if the existing file cannot be read safely.
     """
-    if not BINDINGS_LUA_PATH.exists():
-        original_content = "-- User keybinding overrides\n"
-    else:
-        try:
-            original_content = BINDINGS_LUA_PATH.read_text(encoding="utf-8")
-        except Exception:
-            original_content = ""
+    original_content = read_existing_file(BINDINGS_LUA_PATH, "-- User keybinding overrides\n")
 
     lines = []
     lines.append(BINDINGS_START_MARKER)
@@ -563,6 +642,22 @@ def persist_to_bindings_lua(mappings) -> bool:
 
     return safe_atomic_write(BINDINGS_LUA_PATH, updated_content)
 
+def persist_or_fail(persist_fn, *args) -> bool:
+    """
+    Runs a persist_* function; a SafeWriteError (unreadable tracked config)
+    is reported as JSON and exits non-zero. The live file is left untouched:
+    nothing is unlinked and no empty content is written.
+    """
+    try:
+        return persist_fn(*args)
+    except SafeWriteError as e:
+        print(json.dumps({
+            "success": False,
+            "error": f"Refusing to save: {e}",
+            "path": str(e.target_path)
+        }))
+        sys.exit(1)
+
 def notify_user(title, message, icon="input-mouse"):
     """Send desktop notification via notify-send using fixed compile-time strings."""
     run_cmd(["notify-send", "-a", "Omarchy", "-i", icon, str(title), str(message)])
@@ -621,7 +716,7 @@ def main():
             current["accel_profile"] = new_profile
             current["is_flat"] = (new_profile == "flat")
             eval_ok = apply_hypr_eval(current)
-            persist_to_input_lua(current)
+            persist_or_fail(persist_to_input_lua, current)
             label = "Precision (Raw 1:1)" if new_profile == "flat" else "Desktop (Dynamic)"
             notify_user("Mouse Acceleration", f"Switched to {label}")
             print(json.dumps({"success": eval_ok, "accel_profile": new_profile, "label": label}))
@@ -632,7 +727,7 @@ def main():
             new_val = not current["natural_scroll"]
             current["natural_scroll"] = new_val
             eval_ok = apply_hypr_eval(current)
-            persist_to_input_lua(current)
+            persist_or_fail(persist_to_input_lua, current)
             label = "Natural (Mobile)" if new_val else "Traditional (Classic PC)"
             notify_user("Mouse Scrolling", f"Scroll direction set to {label}")
             print(json.dumps({"success": eval_ok, "natural_scroll": new_val, "label": label}))
@@ -652,8 +747,8 @@ def main():
                 "mouse_refocus": True,
             }
             eval_ok = apply_hypr_eval(defaults)
-            input_changed = persist_to_input_lua(defaults)
-            bindings_changed = persist_to_bindings_lua(DEFAULT_BUTTON_MAPPINGS)
+            input_changed = persist_or_fail(persist_to_input_lua, defaults)
+            bindings_changed = persist_or_fail(persist_to_bindings_lua, DEFAULT_BUTTON_MAPPINGS)
             if bindings_changed or input_changed:
                 run_cmd(["hyprctl", "reload"])
             notify_user("Mouse Settings", "Reset to Omarchy defaults")
@@ -722,10 +817,10 @@ def main():
             eval_ok = True
             if has_input_change:
                 eval_ok = apply_hypr_eval(current)
-                persist_to_input_lua(current)
+                persist_or_fail(persist_to_input_lua, current)
 
             if has_bindings_change:
-                if persist_to_bindings_lua(current.get("button_mappings", {})):
+                if persist_or_fail(persist_to_bindings_lua, current.get("button_mappings", {})):
                     needs_reload = True
 
             if needs_reload:
