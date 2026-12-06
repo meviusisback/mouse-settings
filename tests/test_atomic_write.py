@@ -41,26 +41,34 @@ class Env:
     """Isolated sandbox with a fake Hyprland config dir.
 
     mouse_ctl.py resolves INPUT_LUA_PATH from $HOME at import time, so tests
-    patch it (and the bindings path) to the sandbox and restore afterwards:
-    nothing in this suite may touch the real ~/.config. The containment
-    rules are keyed on realpath(HYPR_CONFIG_DIR) and $HOME, so HYPR_CONFIG_DIR
-    is also pointed at the sandbox. Temp dirs live under $HOME so the
-    same-basename .lua dotfiles rule admits them.
+    patch the path globals to the sandbox and restore afterwards: nothing in
+    this suite may touch the real home. The sandbox mirrors a real layout —
+    HOME_DIR is the sandbox root, HYPR_CONFIG_DIR is
+    <sandbox>/.config/hypr — so dotfiles links "under HOME but outside the
+    hypr tree" have somewhere real to point. The sandbox lives under TMPDIR
+    (tempfile's scratch root), NOT under $HOME, so the suite runs with a
+    read-only home.
     """
 
     def __init__(self):
-        self._tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_test_", dir=Path.home()))
-        self.config = self._tmp / "input.lua"
+        self._tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_test_"))
+        self.home = self._tmp / "home"
+        self.hypr = self.home / ".config" / "hypr"
+        self.hypr.mkdir(parents=True)
+        self.config = self.hypr / "input.lua"
         self._old_paths = (mouse_ctl.INPUT_LUA_PATH, mouse_ctl.BINDINGS_LUA_PATH,
-                           mouse_ctl.LOCK_PATH, mouse_ctl.HYPR_CONFIG_DIR)
+                           mouse_ctl.LOCK_PATH, mouse_ctl.HYPR_CONFIG_DIR,
+                           mouse_ctl.HOME_DIR)
         mouse_ctl.INPUT_LUA_PATH = self.config
-        mouse_ctl.BINDINGS_LUA_PATH = self._tmp / "bindings.lua"
-        mouse_ctl.LOCK_PATH = self._tmp / ".mouse_ctl.lock"
-        mouse_ctl.HYPR_CONFIG_DIR = self._tmp
+        mouse_ctl.BINDINGS_LUA_PATH = self.hypr / "bindings.lua"
+        mouse_ctl.LOCK_PATH = self.hypr / ".mouse_ctl.lock"
+        mouse_ctl.HYPR_CONFIG_DIR = self.hypr
+        mouse_ctl.HOME_DIR = self.home
 
     def cleanup(self):
         (mouse_ctl.INPUT_LUA_PATH, mouse_ctl.BINDINGS_LUA_PATH,
-         mouse_ctl.LOCK_PATH, mouse_ctl.HYPR_CONFIG_DIR) = self._old_paths
+         mouse_ctl.LOCK_PATH, mouse_ctl.HYPR_CONFIG_DIR,
+         mouse_ctl.HOME_DIR) = self._old_paths
         import shutil
         shutil.rmtree(self._tmp, ignore_errors=True)
 
@@ -475,7 +483,7 @@ def test_cli_apply_readonly_dir_refuses(env):
     # Keep the lock file OUT of the read-only directory: file_lock creates
     # it at LOCK_PATH, which points into the sandbox. Point the lock at a
     # separate writable dir for this test.
-    lock_tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_lock_", dir=Path.home()))
+    lock_tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_lock_"))
     old_lock = mouse_ctl.LOCK_PATH
     mouse_ctl.LOCK_PATH = lock_tmp / ".mouse_ctl.lock"
     env.config.parent.chmod(0o555)
@@ -503,7 +511,7 @@ def test_cli_toggle_natural_scroll_readonly_dir_refuses(env):
     if os.geteuid() == 0:
         return
     env.config.write_text("KEEP ME\n", encoding="utf-8")
-    lock_tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_lock_", dir=Path.home()))
+    lock_tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_lock_"))
     old_lock = mouse_ctl.LOCK_PATH
     mouse_ctl.LOCK_PATH = lock_tmp / ".mouse_ctl.lock"
     env.config.parent.chmod(0o555)
@@ -563,9 +571,9 @@ def test_containment_bashrc_link_refused(env):
     with the wrong basename must be refused and left byte-identical."""
     if os.geteuid() == 0:
         return
-    bashrc = Path.home() / ".config" / "mouse_ctl_test_bashrc_target.lua"
+    bashrc = env.home / "mouse_ctl_test_bashrc_target.lua"
     # use a HOME-relative but differently named file; basename rule refuses it
-    victim = Path.home() / "mouse_ctl_test_bashrc_standin"
+    victim = env.home / "mouse_ctl_test_bashrc_standin"
     victim.write_text("PRECIOUS STARTUP FILE\n", encoding="utf-8")
     victim.chmod(0o644)
     env.config.symlink_to(victim)
@@ -636,7 +644,7 @@ def test_dangling_link_refused_no_parents_created(env):
     refused by the ownership-chain stat as well. (A leftover target from a
     previous run is removed first so the link really dangles.)"""
     import shutil as _shutil
-    dangling_root = Path.home() / "mouse_ctl_dangling_test"
+    dangling_root = env.home / "mouse_ctl_dangling_test"
     _shutil.rmtree(dangling_root, ignore_errors=True)  # clear leftovers
     dangling_target = dangling_root / "deeper" / "input.lua"
     env.config.symlink_to(dangling_target)
@@ -774,7 +782,7 @@ def test_env_allowed_root_admits_same_basename_tree(env):
     under HOME is refused; with a bad value, everything is refused."""
     if os.geteuid() == 0:
         return
-    outside_base = Path.home() / "mouse_ctl_envroot_test"
+    outside_base = env.home / "mouse_ctl_envroot_test"
     outside = outside_base / "tree"
     outside.mkdir(parents=True, exist_ok=True)
     outside.chmod(0o755)
