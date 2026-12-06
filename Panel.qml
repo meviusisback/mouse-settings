@@ -190,7 +190,18 @@ Panel {
     command: ["python3", root.scriptPath(), "toggle-accel"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.fetchStatus()
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text || "{}")
+          if (data.success === false && data.error) {
+            root.lastActionNote = "Error"
+          }
+        } catch (e) {
+          root.lastActionNote = "Error"
+        }
+        root.fetchStatus()
+        clearNoteTimer.restart()
+      }
     }
   }
 
@@ -199,7 +210,18 @@ Panel {
     command: ["python3", root.scriptPath(), "toggle-natural-scroll"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.fetchStatus()
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text || "{}")
+          if (data.success === false && data.error) {
+            root.lastActionNote = "Error"
+          }
+        } catch (e) {
+          root.lastActionNote = "Error"
+        }
+        root.fetchStatus()
+        clearNoteTimer.restart()
+      }
     }
   }
 
@@ -208,7 +230,18 @@ Panel {
     command: ["python3", root.scriptPath(), "reset-defaults"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.fetchStatus()
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text || "{}")
+          if (data.success === false && data.error) {
+            root.lastActionNote = "Error"
+          }
+        } catch (e) {
+          root.lastActionNote = "Error"
+        }
+        root.fetchStatus()
+        clearNoteTimer.restart()
+      }
     }
   }
 

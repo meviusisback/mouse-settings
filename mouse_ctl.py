@@ -130,20 +130,26 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
     - Any failure leaves the previous config unchanged and readable at the
       live path.
 
-    Raises SafeWriteError if the existing file cannot be read safely.
-    Returns True on success, False if the replacement could not be written.
+    Raises SafeWriteError if the existing file cannot be read safely OR the
+    replacement cannot be written (ENOSPC, EACCES, mkstemp failure, ...), with
+    the underlying reason in the message. Returns True only on success, so a
+    caller can never mistake a failed save for a successful one.
     """
-    # Read BEFORE anything is replaced; abort the save on any read failure.
-    original_content = read_existing_file(target_path)
+    # Read BEFORE anything is replaced: this is the read guard. A failure
+    # here raises SafeWriteError and aborts the save; the value itself is
+    # intentionally unused (the caller has already computed the new content).
+    read_existing_file(target_path)
 
     # The write destination: resolve symlinks so a tracked link survives and
-    # still points at the same target afterwards.
+    # still points at the same target afterwards. The temp file is created in
+    # the resolved target's directory, so the rename never crosses a
+    # filesystem boundary (no EXDEV for dotfiles links on another mount).
     try:
         write_path = Path(os.path.realpath(target_path))
         tmp_dir = write_path.parent
         tmp_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return False
+    except OSError as e:
+        raise SafeWriteError(target_path, f"cannot prepare write destination ({e.strerror or e})") from e
 
     # Metadata to preserve (mode/ownership) from the file that gets replaced.
     try:
@@ -173,16 +179,16 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
             os.chmod(tmp_path, existing_mode)
         if existing_uid is not None and os.geteuid() == 0:
             os.chown(tmp_path, existing_uid, existing_gid)
-        # fsync the directory so the rename is durable too
+        os.replace(tmp_path, str(write_path))
+        tmp_path = None  # consumed by os.replace
+        # fsync the directory AFTER the rename so the rename itself is durable
         dir_fd = os.open(str(tmp_dir), os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-        os.replace(tmp_path, str(write_path))
-        tmp_path = None  # consumed by os.replace
         return True
-    except Exception:
+    except Exception as e:
         if fd is not None:
             try:
                 os.close(fd)
@@ -193,7 +199,10 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-        return False
+        raise SafeWriteError(
+            target_path,
+            f"write failed ({type(e).__name__}: {e}); previous config left unchanged at the live path"
+        ) from e
 
 def validate_float(val, default: float, min_val: float, max_val: float) -> float:
     """Strictly coerces and clamps a float value, rejecting NaN and Infinities."""
@@ -644,9 +653,10 @@ def persist_to_bindings_lua(mappings) -> bool:
 
 def persist_or_fail(persist_fn, *args) -> bool:
     """
-    Runs a persist_* function; a SafeWriteError (unreadable tracked config)
-    is reported as JSON and exits non-zero. The live file is left untouched:
-    nothing is unlinked and no empty content is written.
+    Runs a persist_* function; a SafeWriteError (unreadable tracked config or
+    failed write) is reported as a JSON error payload and exits non-zero.
+    The live file is left untouched: nothing is unlinked, no empty content is
+    written, and no success payload is printed.
     """
     try:
         return persist_fn(*args)
@@ -715,8 +725,11 @@ def main():
             new_profile = "adaptive" if current["accel_profile"] == "flat" else "flat"
             current["accel_profile"] = new_profile
             current["is_flat"] = (new_profile == "flat")
-            eval_ok = apply_hypr_eval(current)
+            # Persist first: a refused save exits non-zero before any
+            # hyprctl call, so the live session is never changed without
+            # the config to match.
             persist_or_fail(persist_to_input_lua, current)
+            eval_ok = apply_hypr_eval(current)
             label = "Precision (Raw 1:1)" if new_profile == "flat" else "Desktop (Dynamic)"
             notify_user("Mouse Acceleration", f"Switched to {label}")
             print(json.dumps({"success": eval_ok, "accel_profile": new_profile, "label": label}))
@@ -726,8 +739,8 @@ def main():
             current = get_current_status()
             new_val = not current["natural_scroll"]
             current["natural_scroll"] = new_val
-            eval_ok = apply_hypr_eval(current)
             persist_or_fail(persist_to_input_lua, current)
+            eval_ok = apply_hypr_eval(current)
             label = "Natural (Mobile)" if new_val else "Traditional (Classic PC)"
             notify_user("Mouse Scrolling", f"Scroll direction set to {label}")
             print(json.dumps({"success": eval_ok, "natural_scroll": new_val, "label": label}))
@@ -746,9 +759,11 @@ def main():
                 "scroll_button_lock": False,
                 "mouse_refocus": True,
             }
-            eval_ok = apply_hypr_eval(defaults)
+            # Persist first: a refused save exits non-zero before any
+            # hyprctl call (no eval, no reload) and no success payload.
             input_changed = persist_or_fail(persist_to_input_lua, defaults)
             bindings_changed = persist_or_fail(persist_to_bindings_lua, DEFAULT_BUTTON_MAPPINGS)
+            eval_ok = apply_hypr_eval(defaults)
             if bindings_changed or input_changed:
                 run_cmd(["hyprctl", "reload"])
             notify_user("Mouse Settings", "Reset to Omarchy defaults")
@@ -814,14 +829,19 @@ def main():
                     print(json.dumps({"success": False, "error": f"Invalid JSON: {e}"}))
                     return
 
-            eval_ok = True
+            # Persist first: a refused save exits non-zero before any
+            # hyprctl call (no eval, no reload, no configerrors poll) and
+            # no success payload.
             if has_input_change:
-                eval_ok = apply_hypr_eval(current)
                 persist_or_fail(persist_to_input_lua, current)
 
             if has_bindings_change:
                 if persist_or_fail(persist_to_bindings_lua, current.get("button_mappings", {})):
                     needs_reload = True
+
+            eval_ok = True
+            if has_input_change:
+                eval_ok = apply_hypr_eval(current)
 
             if needs_reload:
                 run_cmd(["hyprctl", "reload"])

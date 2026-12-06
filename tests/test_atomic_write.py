@@ -17,10 +17,13 @@ They pin down the safe-save contract:
    target, mode is preserved, and no .tmp files are left behind.
 """
 
+import io
+import json
 import os
 import stat
 import sys
 import tempfile
+import unittest.mock as mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -67,6 +70,43 @@ def make_env(fn):
     wrapper.__name__ = fn.__name__
     wrapper.__doc__ = fn.__doc__
     return wrapper
+
+
+class HyprctlSpy:
+    """Records every hyprctl/upower subprocess invocation made through
+    run_cmd. `commands` exposes just the invoked binaries; `hyprctl_calls`
+    filters to hyprctl itself."""
+
+    def __init__(self):
+        self.calls = []
+        self._patcher = None
+
+    def __enter__(self):
+        def spy(cmd):
+            self.calls.append(list(cmd))
+            return 0, "", ""
+        self._patcher = mock.patch.object(mouse_ctl, "run_cmd", side_effect=spy)
+        self._patcher.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._patcher.stop()
+        return False
+
+    @property
+    def commands(self):
+        return [c[0] for c in self.calls]
+
+    @property
+    def hyprctl_calls(self):
+        return [c for c in self.calls if c and c[0] == "hyprctl"]
+
+    @property
+    def hyprctl_state_changes(self):
+        """hyprctl calls that change the live session (eval, reload) or that
+        only run after a completed save (configerrors). getoption/devices
+        polls are read-only and happen before the save."""
+        return [c for c in self.hyprctl_calls if c[1] in ("eval", "reload", "configerrors")]
 
 
 # ---------------------------------------------------------------------------
@@ -164,15 +204,19 @@ def test_read_failure_falls_through_persist(env):
 @make_env
 def test_write_failure_keeps_original(env):
     """Simulated write failure (monkeypatched os.replace) must leave the
-    original content, mode, and path in place, and clean up the tmp file."""
+    original content, mode, and path in place, clean up the tmp file, and
+    now raise SafeWriteError so no caller can report success."""
     env.config.write_text("ORIGINAL\n", encoding="utf-8")
     env.config.chmod(0o600)
 
     import unittest.mock as mock
-    real_replace = os.replace
     with mock.patch("os.replace", side_effect=OSError(28, "No space left on device")):
-        ok = mouse_ctl.safe_atomic_write(env.config, "DOOMED WRITE\n")
-    assert ok is False, "write should report failure"
+        try:
+            mouse_ctl.safe_atomic_write(env.config, "DOOMED WRITE\n")
+            raised = False
+        except mouse_ctl.SafeWriteError:
+            raised = True
+    assert raised, "write failure must raise SafeWriteError (never a silent False)"
     assert env.config.read_text(encoding="utf-8") == "ORIGINAL\n", "original content must survive"
     assert stat.S_IMODE(env.config.stat().st_mode) == 0o600, "original mode must survive"
     leftovers = [p for p in env.config.parent.iterdir() if p.name.endswith(".tmp")]
@@ -182,12 +226,16 @@ def test_write_failure_keeps_original(env):
 @make_env
 def test_failed_never_writes_empty(env):
     """Even when the caller passes empty content, a failed write must leave
-    the previous (non-empty) config at the live path."""
+    the previous (non-empty) config at the live path and raise."""
     env.config.write_text("REAL CONFIG\n", encoding="utf-8")
     import unittest.mock as mock
     with mock.patch("os.replace", side_effect=OSError(28, "No space left on device")):
-        ok = mouse_ctl.safe_atomic_write(env.config, "")
-    assert ok is False
+        try:
+            mouse_ctl.safe_atomic_write(env.config, "")
+            raised = False
+        except mouse_ctl.SafeWriteError:
+            raised = True
+    assert raised, "write failure must raise SafeWriteError"
     assert env.config.read_text(encoding="utf-8") == "REAL CONFIG\n", "empty content must never replace a real config"
 
 
@@ -277,6 +325,169 @@ def test_persist_or_fail_exits_nonzero(env):
         raised = True
         assert e.code != 0, "must exit non-zero"
     assert raised, "persist_or_fail must exit on SafeWriteError"
+
+
+# ---------------------------------------------------------------------------
+# Item 2: directory fsync must run AFTER the rename (durable rename)
+# ---------------------------------------------------------------------------
+
+@make_env
+def test_dirsync_after_replace(env):
+    """Pin the durability order: os.replace happens strictly before the
+    directory-level os.fsync, so the rename itself is the thing made
+    durable. Spies record the call order of both."""
+    env.config.write_text("OLD\n", encoding="utf-8")
+    order = []
+    real_replace, real_fsync = os.replace, os.fsync
+
+    def spy_replace(src, dst, *a, **kw):
+        order.append("replace")
+        return real_replace(src, dst, *a, **kw)
+
+    def spy_fsync(fd):
+        # Track every fsync call. The file object's own fsync uses fileno()
+        # too, so distinguish by what the fd points at: only the directory
+        # fsync targets a directory.
+        order.append("dirfsync" if stat.S_ISDIR(os.fstat(fd).st_mode) else "filefsync")
+        return real_fsync(fd)
+
+    with mock.patch("os.replace", side_effect=spy_replace), \
+         mock.patch("os.fsync", side_effect=spy_fsync):
+        ok = mouse_ctl.safe_atomic_write(env.config, "NEW\n")
+    assert ok
+    assert order.count("replace") == 1, "exactly one rename"
+    assert order.count("dirfsync") >= 1, "directory fsync must happen"
+    assert order.index("replace") < order.index("dirfsync"), \
+        f"rename must precede the directory fsync (order was {order})"
+
+
+# ---------------------------------------------------------------------------
+# Item 1 + 4d: CLI-level refusals — failed write must never report success,
+# must exit non-zero, must leave the file unchanged, and must not invoke
+# hyprctl (no eval, no reload) after a failed save.
+# ---------------------------------------------------------------------------
+
+def _make_write_fail():
+    """Patcher that makes every write to the temp file fail with ENOSPC."""
+    return mock.patch("os.replace", side_effect=OSError(28, "No space left on device"))
+
+
+def _run_cli(argv):
+    """Run mouse_ctl.main() with argv; return (exit_code_or_None, stdout)."""
+    out = io.StringIO()
+    code = None
+    with mock.patch.object(sys, "argv", ["mouse_ctl"] + argv), \
+         mock.patch.object(sys, "stdout", out):
+        try:
+            mouse_ctl.main()
+        except SystemExit as e:
+            code = e.code
+    return code, out.getvalue()
+
+
+@make_env
+def test_cli_apply_write_failure_refuses(env):
+    """apply: failed save must exit non-zero, print a JSON error (no success
+    payload), leave the original file unchanged, and never call hyprctl."""
+    env.config.write_text("ORIGINAL\n", encoding="utf-8")
+    with HyprctlSpy() as spy, _make_write_fail():
+        code, stdout = _run_cli(["apply", "--json-data", '{"sensitivity": 0.5}'])
+    assert code not in (0, None), f"must exit non-zero (got {code})"
+    payload = json.loads(stdout)
+    assert payload.get("success") is False, "no success payload may be printed"
+    assert payload.get("error"), "error reason must be present in the JSON"
+    assert env.config.read_text(encoding="utf-8") == "ORIGINAL\n", "original file must be unchanged"
+    assert spy.hyprctl_state_changes == [], f"no hyprctl eval/reload after a refused save (got {spy.hyprctl_state_changes})"
+
+
+@make_env
+def test_cli_toggle_accel_write_failure_refuses(env):
+    """toggle-accel: failed save must exit non-zero with a JSON error, leave
+    the file unchanged, and skip the hyprctl eval entirely."""
+    env.config.write_text("ORIGINAL\n", encoding="utf-8")
+    with HyprctlSpy() as spy, _make_write_fail():
+        code, stdout = _run_cli(["toggle-accel"])
+    assert code not in (0, None), f"must exit non-zero (got {code})"
+    payload = json.loads(stdout)
+    assert payload.get("success") is False
+    assert payload.get("error")
+    assert env.config.read_text(encoding="utf-8") == "ORIGINAL\n"
+    assert spy.hyprctl_state_changes == [], f"no hyprctl eval/reload after a refused save (got {spy.hyprctl_state_changes})"
+
+
+@make_env
+def test_cli_toggle_accel_success_still_works(env):
+    """Sanity: with the write succeeding, toggle-accel still runs hyprctl and
+    reports success, so the persist-first reorder did not break the path."""
+    env.config.write_text("ORIGINAL\n", encoding="utf-8")
+    with HyprctlSpy() as spy:
+        code, stdout = _run_cli(["toggle-accel"])
+    assert code in (0, None), f"should not exit non-zero (got {code})"
+    payload = json.loads(stdout)
+    assert payload.get("success") is True
+    assert spy.commands, "hyprctl eval should run on a successful save"
+    assert "accel_profile" in env.config.read_text(encoding="utf-8")
+
+
+@make_env
+def test_cli_reset_defaults_write_failure_refuses(env):
+    """reset-defaults: failed save must exit non-zero with a JSON error,
+    leave both files unchanged, and run no hyprctl eval/reload."""
+    env.config.write_text("ORIGINAL INPUT\n", encoding="utf-8")
+    bindings = mouse_ctl.BINDINGS_LUA_PATH
+    bindings.write_text("ORIGINAL BINDINGS\n", encoding="utf-8")
+    with HyprctlSpy() as spy, _make_write_fail():
+        code, stdout = _run_cli(["reset-defaults"])
+    assert code not in (0, None), f"must exit non-zero (got {code})"
+    payload = json.loads(stdout)
+    assert payload.get("success") is False
+    assert payload.get("error")
+    assert env.config.read_text(encoding="utf-8") == "ORIGINAL INPUT\n"
+    assert bindings.read_text(encoding="utf-8") == "ORIGINAL BINDINGS\n"
+    assert spy.hyprctl_state_changes == [], f"no hyprctl reload/eval after a refused save (got {spy.hyprctl_state_changes})"
+
+
+@make_env
+def test_cli_apply_readonly_dir_refuses(env):
+    """apply with the config directory read-only: the save must be refused
+    (non-zero exit, JSON error), the file unchanged, no hyprctl call.
+    Skipped when running as root (permissions don't bind root)."""
+    if os.geteuid() == 0:
+        return
+    env.config.write_text("PRECIOUS\n", encoding="utf-8")
+    env.config.parent.chmod(0o555)
+    try:
+        with HyprctlSpy() as spy:
+            code, stdout = _run_cli(["apply", "--json-data", '{"sensitivity": 0.5}'])
+        assert code not in (0, None), f"must exit non-zero (got {code})"
+        payload = json.loads(stdout)
+        assert payload.get("success") is False
+        assert payload.get("error")
+        assert env.config.read_text(encoding="utf-8") == "PRECIOUS\n"
+        assert spy.hyprctl_state_changes == []
+    finally:
+        env.config.parent.chmod(0o755)
+
+
+@make_env
+def test_cli_toggle_natural_scroll_readonly_dir_refuses(env):
+    """toggle-natural-scroll against a read-only dir: refused with non-zero
+    exit, JSON error, unchanged file, and no hyprctl invocation."""
+    if os.geteuid() == 0:
+        return
+    env.config.write_text("KEEP ME\n", encoding="utf-8")
+    env.config.parent.chmod(0o555)
+    try:
+        with HyprctlSpy() as spy:
+            code, stdout = _run_cli(["toggle-natural-scroll"])
+        assert code not in (0, None)
+        payload = json.loads(stdout)
+        assert payload.get("success") is False
+        assert payload.get("error")
+        assert env.config.read_text(encoding="utf-8") == "KEEP ME\n"
+        assert spy.hyprctl_state_changes == []
+    finally:
+        env.config.parent.chmod(0o755)
 
 
 if __name__ == "__main__":
