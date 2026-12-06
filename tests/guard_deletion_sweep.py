@@ -228,13 +228,14 @@ MUTATIONS = [
         ),
         ["test_ownership_world_writable_dir_refused"],
     ),
-    # Guard 8: root refusal (euid == 0). Mutation: drop the check entirely.
+    # Guard 8: root refusal (euid == 0). Mutation: turn the check into a
+    # tautology-free no-op (keep the block, drop the raise).
     (
         "root-refusal",
         lambda src: (
             re.subn(
-                r'if os\.geteuid\(\) == 0:\n\s+raise SafeWriteError\(target_path, "refusing to run as root; nothing in this plugin needs root"\)',
-                "if False:  # MUTATION: root refusal deleted",
+                r'raise SafeWriteError\(target_path, "refusing to run as root; nothing in this plugin needs root"\)',
+                "pass  # MUTATION: root refusal deleted",
                 src,
             )
         ),
