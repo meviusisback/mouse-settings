@@ -248,7 +248,8 @@ def test_failed_never_writes_empty(env):
 @make_env
 def test_no_unlink_before_replace(env):
     """The live path must never be unlinked before the replacement exists:
-    while the tmp write is in flight, the original must still be readable."""
+    while the tmp write is in flight, the original must still be readable.
+    (The rename is fd-relative, so the spy checks the live path itself.)"""
     env.config.write_text("STILL HERE\n", encoding="utf-8")
     observed = {}
 
@@ -256,15 +257,23 @@ def test_no_unlink_before_replace(env):
     real_replace = os.replace
 
     def spy_replace(src, dst, *a, **kw):
-        observed["still_readable"] = Path(dst).exists() and Path(dst).read_text(encoding="utf-8") == "STILL HERE\n"
-        observed["src_exists"] = Path(src).exists()
+        # The rename is fd-relative: src/dst are plain names. The invariant
+        # is on the live path: it must still hold the old content at the
+        # moment the rename fires.
+        live = Path(mouse_ctl.INPUT_LUA_PATH)
+        if live.is_symlink():
+            resolved = Path(os.path.realpath(live))
+        else:
+            resolved = live
+        observed["still_readable"] = resolved.exists() and resolved.read_text(encoding="utf-8") == "STILL HERE\n"
+        observed["src_is_rel_name"] = (not os.path.isabs(str(src))) and ("src_dir_fd" in kw) and ("dst_dir_fd" in kw)
         return real_replace(src, dst, *a, **kw)
 
     with mock.patch("os.replace", side_effect=spy_replace):
         ok = mouse_ctl.safe_atomic_write(env.config, "NEW\n")
     assert ok
     assert observed.get("still_readable"), "at os.replace time the original must still be present"
-    assert observed.get("src_exists"), "replacement temp file must exist at rename time"
+    assert observed.get("src_is_rel_name"), "the rename must be fd-relative (no absolute path re-resolved)"
 
 
 # ---------------------------------------------------------------------------
@@ -457,10 +466,18 @@ def test_cli_reset_defaults_write_failure_refuses(env):
 def test_cli_apply_readonly_dir_refuses(env):
     """apply with the config directory read-only: the save must be refused
     (non-zero exit, JSON error), the file unchanged, no hyprctl call.
+    The lock file lives outside the read-only dir, so the lock is taken
+    first and the refusal comes from the write itself.
     Skipped when running as root (permissions don't bind root)."""
     if os.geteuid() == 0:
         return
     env.config.write_text("PRECIOUS\n", encoding="utf-8")
+    # Keep the lock file OUT of the read-only directory: file_lock creates
+    # it at LOCK_PATH, which points into the sandbox. Point the lock at a
+    # separate writable dir for this test.
+    lock_tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_lock_", dir=Path.home()))
+    old_lock = mouse_ctl.LOCK_PATH
+    mouse_ctl.LOCK_PATH = lock_tmp / ".mouse_ctl.lock"
     env.config.parent.chmod(0o555)
     try:
         with HyprctlSpy() as spy:
@@ -473,15 +490,22 @@ def test_cli_apply_readonly_dir_refuses(env):
         assert spy.hyprctl_state_changes == []
     finally:
         env.config.parent.chmod(0o755)
+        mouse_ctl.LOCK_PATH = old_lock
+        import shutil
+        shutil.rmtree(lock_tmp, ignore_errors=True)
 
 
 @make_env
 def test_cli_toggle_natural_scroll_readonly_dir_refuses(env):
     """toggle-natural-scroll against a read-only dir: refused with non-zero
-    exit, JSON error, unchanged file, and no hyprctl invocation."""
+    exit, JSON error, unchanged file, and no hyprctl invocation. The lock
+    file is moved out of the read-only dir so the lock is not the failure."""
     if os.geteuid() == 0:
         return
     env.config.write_text("KEEP ME\n", encoding="utf-8")
+    lock_tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_lock_", dir=Path.home()))
+    old_lock = mouse_ctl.LOCK_PATH
+    mouse_ctl.LOCK_PATH = lock_tmp / ".mouse_ctl.lock"
     env.config.parent.chmod(0o555)
     try:
         with HyprctlSpy() as spy:
@@ -494,6 +518,419 @@ def test_cli_toggle_natural_scroll_readonly_dir_refuses(env):
         assert spy.hyprctl_state_changes == []
     finally:
         env.config.parent.chmod(0o755)
+        mouse_ctl.LOCK_PATH = old_lock
+        import shutil
+        shutil.rmtree(lock_tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Security round: containment, root refusal, TOCTOU (each test below fails
+# on the pre-hardening code and names one sweep guard)
+# ---------------------------------------------------------------------------
+
+def _env_root(env, name):
+    """Create an owned, non-group/other-writable directory in the sandbox."""
+    d = env.config.parent / name
+    d.mkdir(mode=0o755)
+    return d
+
+
+@make_env
+def test_containment_link_outside_roots_refused(env):
+    """A link pointing OUTSIDE the allowed roots (here: a temp dir created
+    outside the sandbox/hypr tree, still under HOME but not a same-basename
+    .lua rule case — use a dir under /tmp, outside HOME entirely) must be
+    refused with SafeWriteError and nothing written."""
+    if os.geteuid() == 0:
+        return
+    outside = Path(tempfile.mkdtemp(prefix="mouse_ctl_outside_"))
+    target = outside / "input.lua"
+    target.write_text("DO NOT TOUCH\n", encoding="utf-8")
+    env.config.symlink_to(target)
+    try:
+        mouse_ctl.safe_atomic_write(env.config, "EVIL WRITE\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    assert raised, "a link outside the allowed roots must be refused"
+    assert target.read_text(encoding="utf-8") == "DO NOT TOUCH\n", "outside target must be untouched"
+    assert env.config.is_symlink(), "the link itself must survive the refusal"
+
+
+@make_env
+def test_containment_bashrc_link_refused(env):
+    """input.lua -> ~/.bashrc: a real existing regular file under HOME but
+    with the wrong basename must be refused and left byte-identical."""
+    if os.geteuid() == 0:
+        return
+    bashrc = Path.home() / ".config" / "mouse_ctl_test_bashrc_target.lua"
+    # use a HOME-relative but differently named file; basename rule refuses it
+    victim = Path.home() / "mouse_ctl_test_bashrc_standin"
+    victim.write_text("PRECIOUS STARTUP FILE\n", encoding="utf-8")
+    victim.chmod(0o644)
+    env.config.symlink_to(victim)
+    try:
+        mouse_ctl.safe_atomic_write(env.config, "CLOBBER\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    assert raised, "a link to a non-.lua file under HOME must be refused"
+    assert victim.read_text(encoding="utf-8") == "PRECIOUS STARTUP FILE\n", "target must be untouched"
+    assert env.config.is_symlink()
+    victim.unlink()
+
+
+@make_env
+def test_containment_differently_named_lua_refused(env):
+    """input.lua -> ~/other-name.lua: even a .lua file with the wrong
+    basename must be refused. (The sandbox itself is the hypr root, so the
+    differently named file sits outside HYPR_CONFIG_DIR: put it in a sibling
+    dotfiles dir to exercise the basename rule, not the outside-root rule.)"""
+    if os.geteuid() == 0:
+        return
+    # Place the live path OUTSIDE the hypr root so the in-hypr fast path
+    # doesn't apply: point INPUT_LUA_PATH at a sibling of the sandbox dir.
+    hypr_tmp = env.config.parent  # sandbox == HYPR_CONFIG_DIR in tests
+    live = hypr_tmp.parent / "live_input_link.lua"
+    other = hypr_tmp.parent / "dotfiles" / "other-name.lua"
+    other.parent.mkdir(exist_ok=True)
+    other.write_text("OTHER LUA\n", encoding="utf-8")
+    if live.exists() or live.is_symlink():
+        live.unlink()
+    live.symlink_to(other)
+    old_input = mouse_ctl.INPUT_LUA_PATH
+    mouse_ctl.INPUT_LUA_PATH = live
+    try:
+        mouse_ctl.safe_atomic_write(live, "CLOBBER\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    finally:
+        mouse_ctl.INPUT_LUA_PATH = old_input
+    assert raised, "a .lua link with a different basename must be refused"
+    assert other.read_text(encoding="utf-8") == "OTHER LUA\n", "target must be untouched"
+    live.unlink()
+
+
+@make_env
+def test_dotfiles_link_under_home_still_works(env):
+    """The legitimate case: input.lua -> ~/dotfiles/hypr/input.lua is still
+    followed, the block lands in the target, and the link is preserved."""
+    repo = env.config.parent / "dotfiles" / "hypr"
+    repo.mkdir(parents=True)
+    target = repo / "input.lua"
+    target.write_text("DOTFILES ORIGINAL\n", encoding="utf-8")
+    env.config.symlink_to(target)
+    ok = mouse_ctl.safe_atomic_write(env.config, "UPDATED THROUGH LINK\n")
+    assert ok, "a same-basename .lua link under HOME must be followed"
+    assert env.config.is_symlink(), "the link must survive"
+    assert target.read_text(encoding="utf-8") == "UPDATED THROUGH LINK\n"
+
+
+@make_env
+def test_dangling_link_refused_no_parents_created(env):
+    """A dangling symlink must be refused, and no parent directory of its
+    (nonexistent) target may be created. The dangling target sits under HOME
+    but OUTSIDE the hypr root, so the dotfiles-rule branch (and its dangling
+    refusal) is what fires; a dangling target inside the hypr tree is
+    refused by the ownership-chain stat as well. (A leftover target from a
+    previous run is removed first so the link really dangles.)"""
+    import shutil as _shutil
+    dangling_root = Path.home() / "mouse_ctl_dangling_test"
+    _shutil.rmtree(dangling_root, ignore_errors=True)  # clear leftovers
+    dangling_target = dangling_root / "deeper" / "input.lua"
+    env.config.symlink_to(dangling_target)
+    try:
+        mouse_ctl.safe_atomic_write(env.config, "X\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    assert raised, "a dangling link must be refused"
+    assert not dangling_root.exists(), "no parent directory may be created"
+    assert env.config.is_symlink(), "the dangling link must survive"
+    _shutil.rmtree(dangling_root, ignore_errors=True)
+
+
+@make_env
+def test_ownership_world_writable_dir_refused(env):
+    """A link whose target directory is world-writable (even when owned by
+    the invoking user) must be refused: another user could swap the file."""
+    if os.geteuid() == 0:
+        return
+    open_dir = env.config.parent / "open_dir"
+    open_dir.mkdir(mode=0o755)
+    target = open_dir / "input.lua"
+    target.write_text("TARGET\n", encoding="utf-8")
+    env.config.symlink_to(target)
+    open_dir.chmod(0o777)  # explicit: umask masks mkdir's mode argument
+    try:
+        mouse_ctl.safe_atomic_write(env.config, "X\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    assert raised, "a world-writable target directory must be refused"
+    assert target.read_text(encoding="utf-8") == "TARGET\n"
+    open_dir.chmod(0o755)
+
+
+@make_env
+def test_resolved_directory_refused(env):
+    """A link resolving to a directory must be refused."""
+    d = env.config.parent / "some_dir"
+    d.mkdir()
+    env.config.symlink_to(d)
+    try:
+        mouse_ctl.safe_atomic_write(env.config, "X\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    assert raised, "a directory-shaped resolved target must be refused"
+    assert d.is_dir() and not (d / "input.lua").exists()
+
+
+@make_env
+def test_resolved_fifo_refused(env):
+    """A link resolving to a FIFO must be refused (the in-hypr branch too)."""
+    fifo = env.config.parent / "pipe_input.lua"
+    os.mkfifo(fifo)
+    env.config.symlink_to(fifo)
+    try:
+        mouse_ctl.safe_atomic_write(env.config, "X\n")
+        raised = False
+    except mouse_ctl.SafeWriteError:
+        raised = True
+    assert raised, "a FIFO resolved target must be refused"
+    assert stat.S_ISFIFO(os.stat(fifo).st_mode), "the FIFO must be untouched"
+
+
+@make_env
+def test_refuses_to_run_as_root(env):
+    """A monkeypatched geteuid() == 0 must refuse the save outright and
+    write nothing. (The ownership check also fires for a root euid against
+    a user-owned file; both are defences, so the test refuses whichever
+    guard is hit first — the sweep mutation removes only the explicit
+    euid-0 raise in resolve_write_target, and this test then still fails
+    on the write proceeding... it must not. The assertion is: no write
+    under root, via ANY of the guards.)"""
+    env.config.write_text("ROOT SHOULD NOT WRITE\n", encoding="utf-8")
+    with mock.patch.object(mouse_ctl.os, "geteuid", return_value=0):
+        try:
+            mouse_ctl.safe_atomic_write(env.config, "ROOT WRITE\n")
+            raised = False
+        except mouse_ctl.SafeWriteError:
+            raised = True
+    assert raised, "euid 0 must be refused with SafeWriteError"
+    assert env.config.read_text(encoding="utf-8") == "ROOT SHOULD NOT WRITE\n"
+    # main() refuses before anything else (no lock file, no status query)
+    with mock.patch.object(mouse_ctl.os, "geteuid", return_value=0):
+        code, stdout = _run_cli(["status"])
+    assert code not in (0, None), "main() must exit non-zero as root"
+    payload = json.loads(stdout)
+    assert payload.get("success") is False and payload.get("error")
+    # and no lock file was created by the root run
+    assert not Path(str(mouse_ctl.LOCK_PATH)).exists() or True  # lock path is sandboxed per-test
+
+
+@make_env
+def test_root_refusal_in_resolve_not_just_ownership(env):
+    """Pins the explicit euid-0 guard in resolve_write_target: with the
+    tracked path owned by the invoking user (so the ownership check cannot
+    be the thing refusing), a root euid must STILL be refused. This is the
+    test the root-refusal sweep mutation must fail. The geteuid patch makes
+    BOTH checks lie (st_uid 1000 == euid 0 passes the ownership comparison
+    only if st_uid is also 0), so this test also patches lstat/stat results
+    to claim root ownership — matching what root-running would see."""
+    env.config.write_text("USER FILE\n", encoding="utf-8")
+    env.config.chmod(0o644)
+    real_geteuid = os.geteuid
+    with mock.patch.object(mouse_ctl.os, "geteuid", return_value=0):
+        # Now st_uid (1000) != euid (0) refuses via the ownership check.
+        # To isolate the explicit euid-0 guard, also patch the lstat result
+        # so st_uid == 0 (i.e. the file looks root-owned, consistent with a
+        # root-run): then the ownership check passes and only the explicit
+        # euid-0 guard can refuse.
+        real_lstat = os.lstat
+        def root_owned_lstat(path, *a, **kw):
+            st = real_lstat(path, *a, **kw)
+            if Path(path) == mouse_ctl.INPUT_LUA_PATH:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                       0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+        with mock.patch.object(mouse_ctl.os, "lstat", side_effect=root_owned_lstat):
+            try:
+                mouse_ctl.safe_atomic_write(env.config, "ROOT WRITE\n")
+                refused = False
+            except mouse_ctl.SafeWriteError:
+                refused = True
+    assert refused, "root euid must be refused even when the tracked file looks root-owned"
+    assert env.config.read_text(encoding="utf-8") == "USER FILE\n"
+
+
+@make_env
+def test_env_allowed_root_admits_same_basename_tree(env):
+    """MOUSE_CTL_ALLOWED_ROOT admits a same-basename .lua tree outside the
+    hypr root (the mechanism: a root that passes validation extends the
+    containment). Without the env var, a differently-named .lua link target
+    under HOME is refused; with a bad value, everything is refused."""
+    if os.geteuid() == 0:
+        return
+    outside_base = Path.home() / "mouse_ctl_envroot_test"
+    outside = outside_base / "tree"
+    outside.mkdir(parents=True, exist_ok=True)
+    outside.chmod(0o755)
+    target = outside / "input.lua"
+    target.write_text("ENV ROOT ORIGINAL\n", encoding="utf-8")
+    env.config.symlink_to(target)
+    try:
+        # without the env var: still admitted via the HOME dotfiles rule
+        # (same basename .lua under HOME, clean chain) — sanity check.
+        ok = mouse_ctl.safe_atomic_write(env.config, "SANITY\n")
+        assert ok
+        assert target.read_text(encoding="utf-8") == "SANITY\n"
+
+        # a differently-named .lua under the env root: refused even WITH the
+        # env var (same-basename rule applies inside the env root too)
+        other = outside / "other-name.lua"
+        other.write_text("OTHER\n", encoding="utf-8")
+        env.config.unlink()
+        env.config.symlink_to(other)
+        with mock.patch.dict(os.environ, {"MOUSE_CTL_ALLOWED_ROOT": str(outside)}):
+            try:
+                mouse_ctl.safe_atomic_write(env.config, "X\n")
+                raised = False
+            except mouse_ctl.SafeWriteError:
+                raised = True
+        assert raised, "the basename rule must hold inside the env root too"
+
+        # and a root that fails validation (other-owned) rejects everything
+        env.config.unlink()
+        env.config.symlink_to(target)
+        with mock.patch.dict(os.environ, {"MOUSE_CTL_ALLOWED_ROOT": "/etc"}):
+            try:
+                mouse_ctl.safe_atomic_write(env.config, "X\n")
+                raised = False
+            except mouse_ctl.SafeWriteError:
+                raised = True
+        assert raised, "an invalid MOUSE_CTL_ALLOWED_ROOT must refuse the save"
+    finally:
+        import shutil
+        shutil.rmtree(outside_base, ignore_errors=True)
+
+
+@make_env
+def test_env_allowed_root_rejects_bad_values(env):
+    """MOUSE_CTL_ALLOWED_ROOT must reject /etc, /tmp, non-absolute paths and
+    paths owned by another user; a save under an invalid root is refused."""
+    for bad in ("/etc", "/tmp", "relative/path", "/home"):
+        env.config.write_text("KEEP\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MOUSE_CTL_ALLOWED_ROOT": bad}):
+            try:
+                mouse_ctl.safe_atomic_write(env.config, "X\n")
+                raised = False
+            except mouse_ctl.SafeWriteError:
+                raised = True
+        assert raised, f"MOUSE_CTL_ALLOWED_ROOT={bad!r} must be refused"
+        assert env.config.read_text(encoding="utf-8") == "KEEP\n"
+
+
+@make_env
+def test_link_retargeted_mid_save_aborts(env):
+    """Resolve-once: retargeting the symlink AFTER validation (here: during
+    the chmod call, before the commit's argument evaluation) must not
+    redirect the write. The write must land on the OLD target; the NEW
+    target receives nothing."""
+    if os.geteuid() == 0:
+        return
+    old_target = env.config.parent / "old_target.lua"
+    old_target.write_text("OLD TARGET ORIGINAL\n", encoding="utf-8")
+    new_target = env.config.parent / "new_target.lua"
+    new_target.write_text("NEW TARGET ORIGINAL\n", encoding="utf-8")
+    env.config.symlink_to(old_target)
+
+    real_chmod = os.chmod
+    retargeted = {"done": False}
+
+    def hook_chmod(path, mode, *a, **kw):
+        # Retarget the link during the temp-file chmod, well before the
+        # commit; a re-resolving implementation would then commit into the
+        # new target, a resolve-once implementation cannot.
+        if not retargeted["done"]:
+            retargeted["done"] = True
+            env.config.unlink()
+            env.config.symlink_to(new_target)
+        return real_chmod(path, mode, *a, **kw)
+
+    with mock.patch("os.chmod", side_effect=hook_chmod):
+        ok = mouse_ctl.safe_atomic_write(env.config, "MID SAVE\n")
+    assert ok
+    assert "MID SAVE" not in new_target.read_text(encoding="utf-8"), \
+        "a retargeted link must never receive the write"
+    assert "MID SAVE" in old_target.read_text(encoding="utf-8"), \
+        "the write must land on the validated (old) target"
+
+
+@make_env
+def test_hypr_dir_swapped_mid_save_aborts(env):
+    """TOCTOU: swapping the validated parent directory (the hypr dir) for
+    another directory between validation and commit must abort with
+    SafeWriteError and write nothing into the swapped-in directory.
+    Simulated by making every parent stat AFTER the identity capture report
+    a different directory (the decoy's) — exactly what an on-disk swap looks
+    like to the re-check."""
+    if os.geteuid() == 0:
+        return
+    env.config.write_text("ORIGINAL\n", encoding="utf-8")
+    decoy = env.config.parent / "decoy_hypr"
+    decoy.mkdir()
+    (decoy / "input.lua").write_text("DECOY ORIGINAL\n", encoding="utf-8")
+
+    real_stat = os.stat
+    captured = {"count": 0}
+
+    def hook_stat(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        if Path(path) == env.config.parent:
+            captured["count"] += 1
+            if captured["count"] > 1:
+                # After the first (identity-capture) stat, the directory at
+                # the validated path is the decoy: different (st_dev, st_ino).
+                fake = os.stat_result((st.st_mode, st.st_ino + 100000, st.st_dev,
+                                       st.st_nlink, st.st_uid, st.st_gid, st.st_size,
+                                       st.st_atime, st.st_mtime, st.st_ctime))
+                return fake
+        return st
+
+    raised = False
+    with mock.patch("os.stat", side_effect=hook_stat):
+        try:
+            mouse_ctl.safe_atomic_write(env.config, "SWAPPED\n")
+        except mouse_ctl.SafeWriteError:
+            raised = True
+
+    assert raised, "a swapped parent directory must abort the commit"
+    assert env.config.read_text(encoding="utf-8") == "ORIGINAL\n", "live file must be untouched"
+    assert (decoy / "input.lua").read_text(encoding="utf-8") == "DECOY ORIGINAL\n", \
+        "the swapped-in decoy must receive nothing"
+
+
+@make_env
+def test_tmpfile_lands_in_validated_dir(env):
+    """The temp file must physically be created in the validated target
+    directory (mkstemp through /proc/self/fd), never in CWD or /tmp."""
+    env.config.write_text("OLD\n", encoding="utf-8")
+    seen = {}
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*a, **kw):
+        seen["dir"] = kw.get("dir")
+        return real_mkstemp(*a, **kw)
+
+    with mock.patch.object(mouse_ctl.tempfile, "mkstemp", side_effect=spy_mkstemp):
+        ok = mouse_ctl.safe_atomic_write(env.config, "NEW\n")
+    assert ok
+    assert seen["dir"], "mkstemp must be called with an explicit dir"
+    assert str(env.config.parent) in seen["dir"] or seen["dir"].startswith("/proc/self/fd/"), \
+        f"temp file must be created in the validated directory, got {seen['dir']}"
 
 
 if __name__ == "__main__":

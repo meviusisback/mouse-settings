@@ -35,10 +35,18 @@ INPUT_LUA_PATH = Path.home() / ".config" / "hypr" / "input.lua"
 BINDINGS_LUA_PATH = Path.home() / ".config" / "hypr" / "bindings.lua"
 LOCK_PATH = Path.home() / ".config" / "hypr" / ".mouse_ctl.lock"
 
-# Directory of the live config files. Realpath'd once: every resolved write
-# target must sit inside this tree (or inside MOUSE_CTL_ALLOWED_ROOT, see
-# resolve_write_target).
+# Directory of the live config files, and the invoking user's home. Both are
+# resolved once here; every resolved write target must sit inside the hypr
+# tree (or satisfy the dotfiles rule under HOME_DIR / MOUSE_CTL_ALLOWED_ROOT,
+# see resolve_write_target). Tests patch these globals to a sandbox so the
+# suite never touches the real home.
+HOME_DIR = Path.home()
 HYPR_CONFIG_DIR = Path.home() / ".config" / "hypr"
+
+# Set by safe_atomic_write: True when the post-rename directory fsync
+# succeeded (the rename is durable), False when the rename committed but
+# its durability could not be confirmed. Reset at each save.
+LAST_SAVE_DURABLE = True
 
 START_MARKER = "-- [[ OMARCHY_MOUSE_SETTINGS_START ]]"
 END_MARKER = "-- [[ OMARCHY_MOUSE_SETTINGS_END ]]"
@@ -74,20 +82,31 @@ SIMULATE_BUTTON_CODES = {
 
 @contextmanager
 def file_lock():
-    """Acquires an exclusive lock across read-modify-write operations to prevent races."""
-    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    """Acquires an advisory lock across read-modify-write operations to
+    prevent races between cooperating writers. If the lock cannot be taken
+    the write still proceeds; a failing lock directory is reported as a
+    SafeWriteError, never a traceback."""
+    lock_file = None
     try:
-        with open(LOCK_PATH, "w") as lock_file:
+        try:
+            LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = open(LOCK_PATH, "w")
+        except OSError as e:
+            raise SafeWriteError(LOCK_PATH, f"cannot open lock file ({e.strerror or e})") from e
+        try:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+        finally:
             try:
-                yield
-            finally:
-                try:
-                    fcntl.flock(lock_file, fcntl.LOCK_UN)
-                except Exception:
-                    pass
-    except Exception:
-        yield
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            except Exception:
+                pass
+    finally:
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
 
 class SafeWriteError(Exception):
     """Raised when a tracked config file cannot be read or written safely."""
@@ -110,13 +129,13 @@ def _commonpath_ok(candidate: str, root: str) -> bool:
 
 def _check_dir_ownership(dir_path: Path, up_to: Path) -> None:
     """
-    Containment ownership checks: dir_path and each ancestor up to (and
-    excluding) `up_to` must be owned by the invoking user and must not be
+    Containment ownership checks: dir_path and each ancestor up to and
+    including `up_to` must be owned by the invoking user and must not be
     group- or other-writable. Raises SafeWriteError otherwise.
     """
     euid = os.geteuid()
-    cur = Path(os.path.realpath(dir_path))
     stop = Path(os.path.realpath(up_to))
+    cur = Path(os.path.realpath(dir_path))
     while True:
         try:
             st = os.stat(cur)
@@ -133,21 +152,17 @@ def _check_dir_ownership(dir_path: Path, up_to: Path) -> None:
 
 def _allowed_roots():
     """The optional extra allowed root from MOUSE_CTL_ALLOWED_ROOT, validated.
-    Returns (root_path, error_message); (None, msg) when unset or invalid."""
+    Returns (root_path, error_message); (None, msg) when unset or invalid.
+    The root itself AND its ancestors up to / must not be group- or
+    other-writable, so another user cannot swap the tree."""
     raw = os.environ.get("MOUSE_CTL_ALLOWED_ROOT", "").strip()
     if not raw:
         return None, None
     root = Path(os.path.realpath(raw))
     if not root.is_absolute():
         return None, f"MOUSE_CTL_ALLOWED_ROOT must be an absolute path, got {raw!r}"
-    if root == Path("/home") or root == Path("/"):
+    if root in (Path("/"), Path("/home"), Path("/etc"), Path("/usr"), Path("/tmp")):
         return None, f"MOUSE_CTL_ALLOWED_ROOT must not be {root}"
-    if raw in ("/etc", "/usr", "/tmp", "/home") or root in (Path("/etc"), Path("/usr"), Path("/tmp")):
-        return None, f"MOUSE_CTL_ALLOWED_ROOT must not be {root}"
-    if Path.home() == root or str(root).startswith(str(Path.home()) + os.sep):
-        # inside the user's home: already admitted via the dotfiles rule,
-        # allowing it as a root would widen nothing but keep config simple
-        pass
     try:
         st = os.stat(root)
     except OSError as e:
@@ -158,6 +173,15 @@ def _allowed_roots():
         return None, f"MOUSE_CTL_ALLOWED_ROOT {root} is owned by uid {st.st_uid}, not by the invoking user"
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return None, f"MOUSE_CTL_ALLOWED_ROOT {root} is group- or other-writable"
+    anc = root.parent
+    while anc != anc.parent:
+        try:
+            ast = os.stat(anc)
+        except OSError as e:
+            return None, f"MOUSE_CTL_ALLOWED_ROOT ancestor {anc} is not usable ({e.strerror or e})"
+        if ast.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return None, f"MOUSE_CTL_ALLOWED_ROOT ancestor {anc} is group- or other-writable"
+        anc = anc.parent
     return root, None
 
 
@@ -168,32 +192,38 @@ def resolve_write_target(target_path: Path):
     Containment rules (all resolved with realpath once; the returned path is
     the ONLY path used for stat, mode copy and rename — no re-traversal):
 
-    - The resolved target must be inside realpath(~/.config/hypr), OR
-      - be an existing regular file whose name ends .lua AND whose basename
-        equals the tracked config's basename (so a stow/chezmoi link to
-        ~/dotfiles/hypr/input.lua works, but ~/.bashrc is refused), AND
-      - every directory from the target's directory up to $HOME be owned by
-        the invoking user and not group- or other-writable.
-    - MOUSE_CTL_ALLOWED_ROOT (optional env var) admits one extra tree with
-      the same same-basename-.lua-regular-file rule. Absolute real path, not
-      /, /home, /etc, /usr or /tmp, owned by the user, not group/other-writable.
+    - The resolved target must be inside realpath(HYPR_CONFIG_DIR) — the
+      normal, always-allowed case — OR all of:
+      - it is an existing regular file whose name ends .lua AND whose
+        basename equals the tracked config's basename (so a stow/chezmoi
+        link to ~/dotfiles/hypr/input.lua works, but ~/.bashrc is refused);
+      - every directory from the target's directory up to HOME_DIR is owned
+        by the invoking user and not group- or other-writable;
+      - MOUSE_CTL_ALLOWED_ROOT (optional env var) admits one extra tree with
+        the same rules: absolute real path, not /, /home, /etc, /usr or
+        /tmp, owned by the user, not group/other-writable.
     - A dangling link is refused: no parent directory is created for it.
     - The resolved target, if it exists, must be a regular file (a directory,
-      FIFO or device is refused).
+      FIFO or device is refused) — this check runs in the in-hypr branch too.
+    - The bootstrap branch (tracked path missing) applies the same checks:
+      its resolved parent must be inside an allowed root with a clean
+      ownership chain.
     """
     if os.geteuid() == 0:
         raise SafeWriteError(target_path, "refusing to run as root; nothing in this plugin needs root")
 
-    live_parent = os.path.realpath(target_path.parent)
     tracked_name = target_path.name
 
-    # The live path itself must be a symlink pointing somewhere, a regular
-    # file, or missing: any other live shape is refused before resolution.
     try:
         live_st = os.lstat(target_path)
     except FileNotFoundError:
-        # missing tracked file: first-run bootstrap at the default location
-        return Path(os.path.realpath(target_path)), None
+        # Missing tracked file: first-run bootstrap at the default location.
+        # Same containment rules apply: the resolved parent must be inside
+        # an allowed root with a clean ownership chain. No mkdir happens
+        # here — the temp file is created later inside the validated dir.
+        resolved = Path(os.path.realpath(target_path))
+        _validate_bootstrap_parent(target_path, resolved)
+        return resolved, None
     except OSError as e:
         raise SafeWriteError(target_path, f"cannot stat tracked path ({e.strerror or e})") from e
 
@@ -203,18 +233,16 @@ def resolve_write_target(target_path: Path):
     is_link = stat.S_ISLNK(live_st.st_mode)
 
     # Resolve ONCE. Everything below uses this single resolved path.
-    resolved_parent = Path(live_parent)
     if is_link:
-        raw = os.readlink(target_path)
+        try:
+            raw = os.readlink(target_path)
+        except OSError as e:
+            raise SafeWriteError(target_path, f"cannot read tracked symlink ({e.strerror or e})") from e
         candidate = Path(raw) if os.path.isabs(raw) else (target_path.parent / raw)
         resolved = Path(os.path.realpath(candidate))
-        resolved_parent = resolved.parent
     else:
         resolved = Path(os.path.realpath(target_path))
-
-    if not _commonpath_ok(str(resolved_parent), str(Path.home())):
-        # outside $HOME entirely: only the hypr dir or an env root can admit it
-        pass  # final decision below, after roots are computed
+    resolved_parent = resolved.parent
 
     hypr_root = Path(os.path.realpath(HYPR_CONFIG_DIR))
     env_root, env_err = _allowed_roots()
@@ -222,18 +250,27 @@ def resolve_write_target(target_path: Path):
         raise SafeWriteError(target_path, env_err)
 
     in_hypr = _commonpath_ok(str(resolved_parent), str(hypr_root))
-    in_home = _commonpath_ok(str(resolved_parent), str(Path.home()))
+    in_home = _commonpath_ok(str(resolved_parent), str(HOME_DIR))
     in_env = env_root is not None and _commonpath_ok(str(resolved_parent), str(env_root))
 
     if in_hypr:
-        # Inside the hypr config tree: the normal case. Ownership up to the
-        # hypr dir must be clean; missing parents are created by the user.
-        _check_dir_ownership(resolved_parent, hypr_root if in_hypr else Path.home())
+        # Inside the hypr config tree: the normal case. Ownership up to and
+        # including the hypr dir must be clean, and the target — which exists
+        # whenever we did not take the bootstrap branch — must be a regular
+        # file (a directory/FIFO/device swapped in for input.lua is refused).
+        _check_dir_ownership(resolved_parent, hypr_root)
+        try:
+            st = os.stat(resolved)
+        except OSError as e:
+            raise SafeWriteError(target_path, f"cannot stat resolved config ({e.strerror or e})") from e
+        if not stat.S_ISREG(st.st_mode):
+            kind = "directory" if stat.S_ISDIR(st.st_mode) else ("FIFO" if stat.S_ISFIFO(st.st_mode) else "special file")
+            raise SafeWriteError(target_path, f"resolved target is a {kind}, not a regular file")
     elif (in_home or in_env) and is_link:
-        # A dotfiles-style link elsewhere under $HOME (or the env root):
+        # A dotfiles-style link elsewhere under HOME_DIR (or the env root):
         # admitted only when it resolves to an existing regular .lua file
         # with the tracked basename, in a user-owned, non-group/other-writable
-        # directory chain up to $HOME (or the env root).
+        # directory chain up to HOME_DIR (or the env root).
         try:
             st = os.stat(resolved)
         except FileNotFoundError as e:
@@ -251,7 +288,7 @@ def resolve_write_target(target_path: Path):
         if not stat.S_ISREG(st.st_mode):
             kind = "directory" if stat.S_ISDIR(st.st_mode) else ("FIFO" if stat.S_ISFIFO(st.st_mode) else "special file")
             raise SafeWriteError(target_path, f"resolved target is a {kind}, not a regular file")
-        root_for_chain = env_root if (in_env and not in_home) else Path.home()
+        root_for_chain = env_root if (in_env and not in_home) else HOME_DIR
         _check_dir_ownership(resolved_parent, root_for_chain)
     elif (in_home or in_env) and not is_link:
         # A regular file directly outside the hypr tree (e.g. the live path
@@ -262,7 +299,7 @@ def resolve_write_target(target_path: Path):
             raise SafeWriteError(target_path, f"cannot stat existing config ({e.strerror or e})") from e
         if resolved.name != tracked_name or not resolved.name.endswith(".lua") or not stat.S_ISREG(st.st_mode):
             raise SafeWriteError(target_path, "tracked path outside the hypr tree must be a regular .lua file")
-        root_for_chain = env_root if (in_env and not in_home) else Path.home()
+        root_for_chain = env_root if (in_env and not in_home) else HOME_DIR
         _check_dir_ownership(resolved_parent, root_for_chain)
     else:
         raise SafeWriteError(
@@ -272,6 +309,36 @@ def resolve_write_target(target_path: Path):
         )
 
     return resolved, live_st
+
+
+def _validate_bootstrap_parent(target_path: Path, resolved: Path) -> None:
+    """Containment for the bootstrap branch (tracked file missing): the
+    resolved parent must be inside an allowed root (the hypr tree, or an
+    env root under HOME) with a clean ownership chain up to the nearest
+    existing ancestor. No directory is created here."""
+    hypr_root = Path(os.path.realpath(HYPR_CONFIG_DIR))
+    env_root, env_err = _allowed_roots()
+    if env_err:
+        raise SafeWriteError(target_path, env_err)
+    resolved_parent = resolved.parent
+    in_hypr = _commonpath_ok(str(resolved_parent), str(hypr_root))
+    in_home = _commonpath_ok(str(resolved_parent), str(HOME_DIR))
+    in_env = env_root is not None and _commonpath_ok(str(resolved_parent), str(env_root))
+    if in_hypr:
+        _check_dir_ownership(resolved_parent, hypr_root)
+    elif in_home or in_env:
+        root_for_chain = env_root if (in_env and not in_home) else HOME_DIR
+        # Walk up to the nearest existing ancestor and validate from there.
+        cur = resolved_parent
+        while not cur.exists():
+            cur = cur.parent
+        _check_dir_ownership(cur, root_for_chain)
+    else:
+        raise SafeWriteError(
+            target_path,
+            f"resolved target {resolved} is outside the allowed roots "
+            f"({hypr_root}" + (f", {env_root}" if env_root else "") + " and same-basename .lua under $HOME)"
+        )
 
 
 def read_existing_file(target_path: Path, default_content: str = "") -> str:
@@ -330,8 +397,16 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
       replacement, so tighter modes are never widened to 0644. Ownership is
       never chowned: the plugin refuses to run as root, so the replacement
       is always created by the invoking user.
+    - The rename is fd-relative on both sides (src_dir_fd/dst_dir_fd), so
+      no path is re-resolved at commit time. Note: the temp file is a NAMED
+      file in the target directory for the brief moment between creation
+      and rename (mkstemp through /proc/self/fd); an O_TMPFILE + linkat
+      approach would avoid the name window but is not portable to all
+      filesystems, so the plain named temp is used.
     - Any failure leaves the previous config unchanged and readable at the
-      live path.
+      live path. If the post-rename directory fsync fails, the write still
+      succeeded and this is signalled via the module-level LAST_SAVE_DURABLE
+      flag (False = rename committed but not proven durable).
 
     Raises SafeWriteError if the file cannot be read safely, the write
     destination fails containment, or the replacement cannot be written.
@@ -368,29 +443,31 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
         raise SafeWriteError(target_path, f"cannot open validated parent directory ({e.strerror or e})") from e
 
     fd = None
-    tmp_path = None
-    committed = False
+    tmp_name = None
+    durable = False
+    global LAST_SAVE_DURABLE
+    LAST_SAVE_DURABLE = True
     try:
         # The temp file is created via the held directory fd, so it
         # physically lands in the validated directory even if the paths
-        # in /proc are played with.
-        fd, tmp_name = tempfile.mkstemp(
+        # in /proc are played with. Note: this creates a NAMED temp file in
+        # the real directory, visible to a same-user process for the brief
+        # moment between creation and rename (an O_TMPFILE + linkat
+        # approach would avoid the name window; mkstemp keeps the code
+        # portable across filesystems that do not support O_TMPFILE).
+        fd, tmp_full = tempfile.mkstemp(
             dir=f"/proc/self/fd/{held_dir_fd}",
             prefix=f"{write_path.name}.",
             suffix=".tmp"
         )
-        # mkstemp went through /proc; recover the real in-directory name
-        tmp_real = Path(os.path.realpath(tmp_name))
-        tmp_path = str(tmp_real)
-        if tmp_real.parent != validated_parent:
-            raise SafeWriteError(target_path, "temp file escaped the validated directory")
+        tmp_name = os.path.basename(tmp_full)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = None  # fd is now owned by the file object
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         if existing_mode is not None:
-            os.chmod(tmp_path, existing_mode)
+            os.chmod(tmp_full, existing_mode)
 
         # TOCTOU re-check immediately before the commit: the held directory
         # fd must still refer to the directory validated at the start, and
@@ -404,12 +481,35 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
                 "validated parent directory was swapped or replaced mid-save; refusing to commit"
             )
 
-        os.replace(tmp_path, str(write_path))
-        committed = True
-        tmp_path = None  # consumed by os.replace
+        # Rename fd-relative on BOTH sides: src via the held dir fd, dst via
+        # a re-proven fd of the validated parent. No absolute path is
+        # re-resolved at commit time, so a rename of the parent directory
+        # between validation and commit cannot redirect the write.
+        reproved_fd = os.open(str(validated_parent), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            rep_now = os.fstat(reproved_fd)
+            if (rep_now.st_dev, rep_now.st_ino) != validated_dir_id:
+                raise SafeWriteError(
+                    target_path,
+                    "validated parent directory was swapped or replaced mid-save; refusing to commit"
+                )
+            os.replace(tmp_name, write_path.name, src_dir_fd=held_dir_fd, dst_dir_fd=reproved_fd)
+        finally:
+            try:
+                os.close(reproved_fd)
+            except OSError:
+                pass
+        tmp_name = None  # consumed by os.replace
 
         # fsync the directory AFTER the rename so the rename itself is durable
-        os.fsync(held_dir_fd)
+        try:
+            os.fsync(held_dir_fd)
+            durable = True
+        except OSError:
+            # The file content is committed; only the directory-entry
+            # durability could not be confirmed.
+            durable = False
+        LAST_SAVE_DURABLE = durable
         return True
     except SafeWriteError:
         raise
@@ -419,15 +519,11 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
                 os.close(fd)
             except OSError:
                 pass
-        if tmp_path is not None and os.path.exists(tmp_path):
+        if tmp_name is not None and held_dir_fd is not None:
             try:
-                os.unlink(tmp_path)
+                os.unlink(tmp_name, dir_fd=held_dir_fd)
             except OSError:
                 pass
-        if committed:
-            # The rename succeeded but post-commit bookkeeping failed; the
-            # write itself is durable, report success.
-            return True
         raise SafeWriteError(
             target_path,
             f"write failed ({type(e).__name__}: {e}); previous config left unchanged at the live path"
@@ -578,12 +674,22 @@ def get_battery(primary_name=""):
 
 
 def read_saved_input_settings():
-    """Reads settings previously saved in the marker block of input.lua."""
+    """Reads settings previously saved in the marker block of input.lua.
+    Distinguishes an absent file ("config_present": false) from an
+    unreadable one ("config_unreadable": true) so the UI can show a
+    degraded state instead of silently pretending the file is empty."""
     settings = {}
     if not INPUT_LUA_PATH.exists():
+        settings["config_present"] = False
         return settings
     try:
         content = INPUT_LUA_PATH.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        settings["config_present"] = True
+        settings["config_unreadable"] = True
+        return settings
+    settings["config_present"] = True
+    try:
         if START_MARKER in content and END_MARKER in content:
             block = content.split(START_MARKER)[1].split(END_MARKER)[0]
             sens_match = re.search(r"sensitivity\s*=\s*([-+]?[0-9]*\.?[0-9]+)", block)
@@ -617,11 +723,13 @@ def read_saved_input_settings():
             if refocus_match:
                 settings["mouse_refocus"] = (refocus_match.group(1) == "true")
     except Exception:
-        pass
+        settings["config_unreadable"] = True
     return settings
 
 def read_saved_button_mappings():
-    """Read saved button mappings from ~/.config/hypr/bindings.lua."""
+    """Read saved button mappings from ~/.config/hypr/bindings.lua.
+    Sets "config_unreadable" when the file exists but cannot be read, so
+    the UI can show a degraded state instead of silently showing defaults."""
     mappings = dict(DEFAULT_BUTTON_MAPPINGS)
     if not BINDINGS_LUA_PATH.exists():
         return mappings
@@ -658,7 +766,7 @@ def read_saved_button_mappings():
             if 'hl.unbind("SUPER + mouse_down")' in block:
                 mappings["super_wheel"] = "disabled"
     except Exception:
-        pass
+        mappings["config_unreadable"] = True
 
     return mappings
 
@@ -907,6 +1015,15 @@ def notify_user(title, message, icon="input-mouse"):
     run_cmd(["notify-send", "-a", "Omarchy", "-i", icon, str(title), str(message)])
 
 def main():
+    # Refuse root before anything else: no lock file, no resolution, no
+    # hyprctl call, no notification must happen under euid 0.
+    if os.geteuid() == 0:
+        print(json.dumps({
+            "success": False,
+            "error": "refusing to run as root; nothing in this plugin needs root"
+        }))
+        sys.exit(1)
+
     parser = argparse.ArgumentParser(description="Omarchy Mouse Control Helper")
     subparsers = parser.add_subparsers(dest="command")
 
@@ -965,8 +1082,17 @@ def main():
             persist_or_fail(persist_to_input_lua, current)
             eval_ok = apply_hypr_eval(current)
             label = "Precision (Raw 1:1)" if new_profile == "flat" else "Desktop (Dynamic)"
-            notify_user("Mouse Acceleration", f"Switched to {label}")
-            print(json.dumps({"success": eval_ok, "accel_profile": new_profile, "label": label}))
+            if eval_ok:
+                notify_user("Mouse Acceleration", f"Switched to {label}")
+            print(json.dumps({
+                "success": eval_ok,
+                "error": None if eval_ok else "hyprctl rejected the new settings",
+                "accel_profile": new_profile,
+                "label": label,
+                "durable": LAST_SAVE_DURABLE
+            }))
+            if not eval_ok:
+                sys.exit(1)
             return
 
         if args.command == "toggle-natural-scroll":
@@ -976,8 +1102,17 @@ def main():
             persist_or_fail(persist_to_input_lua, current)
             eval_ok = apply_hypr_eval(current)
             label = "Natural (Mobile)" if new_val else "Traditional (Classic PC)"
-            notify_user("Mouse Scrolling", f"Scroll direction set to {label}")
-            print(json.dumps({"success": eval_ok, "natural_scroll": new_val, "label": label}))
+            if eval_ok:
+                notify_user("Mouse Scrolling", f"Scroll direction set to {label}")
+            print(json.dumps({
+                "success": eval_ok,
+                "error": None if eval_ok else "hyprctl rejected the new settings",
+                "natural_scroll": new_val,
+                "label": label,
+                "durable": LAST_SAVE_DURABLE
+            }))
+            if not eval_ok:
+                sys.exit(1)
             return
 
         if args.command == "reset-defaults":
@@ -996,12 +1131,33 @@ def main():
             # Persist first: a refused save exits non-zero before any
             # hyprctl call (no eval, no reload) and no success payload.
             input_changed = persist_or_fail(persist_to_input_lua, defaults)
-            bindings_changed = persist_or_fail(persist_to_bindings_lua, DEFAULT_BUTTON_MAPPINGS)
+            try:
+                bindings_changed = persist_or_fail(persist_to_bindings_lua, DEFAULT_BUTTON_MAPPINGS)
+            except SystemExit:
+                # First file saved, second refused: partial save. The live
+                # session is still unchanged; say so rather than claim a
+                # full reset.
+                print(json.dumps({
+                    "success": False,
+                    "error": "input.lua was saved but bindings.lua could not be saved; "
+                             "live session unchanged, defaults not fully applied",
+                    "partial_save": True,
+                    "durable": LAST_SAVE_DURABLE
+                }))
+                sys.exit(1)
             eval_ok = apply_hypr_eval(defaults)
             if bindings_changed or input_changed:
                 run_cmd(["hyprctl", "reload"])
-            notify_user("Mouse Settings", "Reset to Omarchy defaults")
-            print(json.dumps({"success": eval_ok, "status": get_current_status()}))
+            if eval_ok:
+                notify_user("Mouse Settings", "Reset to Omarchy defaults")
+            print(json.dumps({
+                "success": eval_ok,
+                "error": None if eval_ok else "hyprctl rejected the default settings",
+                "durable": LAST_SAVE_DURABLE,
+                "status": get_current_status()
+            }))
+            if not eval_ok:
+                sys.exit(1)
             return
 
         if args.command == "apply":
@@ -1015,7 +1171,7 @@ def main():
                     payload = json.loads(args.json_data)
                     if not isinstance(payload, dict):
                         print(json.dumps({"success": False, "error": "Payload must be a JSON object"}))
-                        return
+                        sys.exit(1)
 
                     # Selective field update with strict validation
                     if "sensitivity" in payload:
@@ -1061,7 +1217,7 @@ def main():
 
                 except Exception as e:
                     print(json.dumps({"success": False, "error": f"Invalid JSON: {e}"}))
-                    return
+                    sys.exit(1)
 
             # Persist first: a refused save exits non-zero before any
             # hyprctl call (no eval, no reload, no configerrors poll) and
@@ -1081,11 +1237,15 @@ def main():
                 run_cmd(["hyprctl", "reload"])
 
             _, err_out, _ = run_cmd(["hyprctl", "configerrors"])
+            ok = eval_ok and not err_out
             print(json.dumps({
-                "success": eval_ok and not err_out,
-                "error": err_out if err_out else None,
+                "success": ok,
+                "error": err_out if err_out else (None if ok else "hyprctl rejected the new settings"),
+                "durable": LAST_SAVE_DURABLE,
                 "status": get_current_status()
             }))
+            if not ok:
+                sys.exit(1)
             return
 
 if __name__ == "__main__":
