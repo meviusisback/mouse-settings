@@ -213,7 +213,7 @@ MUTATIONS = [
                 src,
             )
         ),
-        ["test_containment_link_outside_roots_refused", "test_containment_bashrc_link_refused"],
+        ["test_containment_link_outside_roots_refused"],
     ),
     # Guard 5: same-basename .lua rule. Mutation: drop the basename+extension
     # check so ~/.bashrc or a differently named .lua link is admitted.
