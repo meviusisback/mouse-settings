@@ -48,6 +48,20 @@ Panel {
   property string activeTab: "motion" // "motion" | "scrolling" | "buttons"
   property bool isSaving: false
   property string lastActionNote: ""
+  property string lastErrorDetail: ""  // data.error / data.path from a refused save, PlainText
+
+  function noteError(data) {
+    // Surface backend refusal details: data.error and data.path, rendered
+    // as PlainText wherever lastErrorDetail is bound.
+    var msg = (data && data.error) ? String(data.error) : "Unknown error"
+    if (data && data.path) msg += " (" + String(data.path) + ")"
+    root.lastErrorDetail = msg
+    root.lastActionNote = data && data.partial_save ? "Partial save" : "Error"
+  }
+
+  function clearError() {
+    root.lastErrorDetail = ""
+  }
 
   function scriptPath() {
     return Qt.resolvedUrl("mouse_ctl.py").toString().replace(/^file:\/\//, "")
@@ -162,13 +176,14 @@ Panel {
         var output = text || ""
         try {
           var data = JSON.parse(output)
-          if (data.success) {
-            root.lastActionNote = "Saved"
+          if (data.success === true) {
+            root.lastErrorDetail = ""
+            root.lastActionNote = data.durable === false ? "Saved (not durable)" : "Saved"
           } else {
-            root.lastActionNote = data.error ? "Error" : "Failed"
+            root.noteError(data)
           }
         } catch (e) {
-          root.lastActionNote = "Saved"
+          root.noteError({ error: "no valid response from backend" })
         }
         clearNoteTimer.restart()
       }
@@ -178,7 +193,7 @@ Panel {
       onStreamFinished: {
         if (text.trim() !== "") {
           root.isSaving = false
-          root.lastActionNote = "Error"
+          root.noteError({ error: text.trim() })
           clearNoteTimer.restart()
         }
       }
@@ -190,7 +205,18 @@ Panel {
     command: ["python3", root.scriptPath(), "toggle-accel"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.fetchStatus()
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text || "{}")
+          if (data.success !== true) {
+            root.noteError(data)
+          }
+        } catch (e) {
+          root.noteError({ error: "no valid response from backend" })
+        }
+        root.fetchStatus()
+        clearNoteTimer.restart()
+      }
     }
   }
 
@@ -199,7 +225,18 @@ Panel {
     command: ["python3", root.scriptPath(), "toggle-natural-scroll"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.fetchStatus()
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text || "{}")
+          if (data.success !== true) {
+            root.noteError(data)
+          }
+        } catch (e) {
+          root.noteError({ error: "no valid response from backend" })
+        }
+        root.fetchStatus()
+        clearNoteTimer.restart()
+      }
     }
   }
 
@@ -208,7 +245,18 @@ Panel {
     command: ["python3", root.scriptPath(), "reset-defaults"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.fetchStatus()
+      onStreamFinished: {
+        try {
+          var data = JSON.parse(text || "{}")
+          if (data.success !== true) {
+            root.noteError(data)  // partial_save handled inside noteError
+          }
+        } catch (e) {
+          root.noteError({ error: "no valid response from backend" })
+        }
+        root.fetchStatus()
+        clearNoteTimer.restart()
+      }
     }
   }
 
@@ -243,7 +291,10 @@ Panel {
   Timer {
     id: clearNoteTimer
     interval: 2000
-    onTriggered: root.lastActionNote = ""
+    onTriggered: {
+      root.lastActionNote = ""
+      root.lastErrorDetail = ""
+    }
   }
 
   // Top Bar Icon Button
@@ -1006,11 +1057,24 @@ Panel {
 
         Text {
           text: root.isSaving ? "Saving…" : (root.lastActionNote ? "✓ " + root.lastActionNote : "Live in Hyprland")
-          color: root.isSaving ? Commons.Color.accent : root.dim
+          color: root.isSaving ? Commons.Color.accent : (root.lastActionNote.indexOf("Error") === 0 || root.lastActionNote === "Failed" || root.lastActionNote === "Partial save" ? root.urgent : root.dim)
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           Layout.alignment: Qt.AlignVCenter
         }
+      }
+
+      // Refusal detail (data.error / data.path), rendered as PlainText
+      Text {
+        visible: root.lastErrorDetail !== ""
+        text: root.lastErrorDetail
+        textFormat: Text.PlainText
+        color: root.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        Layout.alignment: Qt.AlignVCenter
       }
     }
   }
