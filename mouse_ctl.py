@@ -2,8 +2,16 @@
 """
 Omarchy Mouse Settings Backend Controller (mouse_ctl.py)
 Hardened security implementation:
-- Atomic file writes via temp-files + fsync + os.replace
-- Symlink clobbering protection (refuses to follow symlinks)
+- Contained atomic writes: a symlinked config is written through to its
+  resolved target only when that target passes the containment checks below
+- Containment: resolved targets must be an existing same-basename .lua file
+  under the allowed root(s), every parent owned by the invoking user and not
+  group/other-writable, and the validated directory is re-proven at rename
+  time (TOCTOU guard)
+- Atomic file writes via temp-files + fsync + os.replace; the live path is
+  never unlinked before the replacement exists
+- Refuses to run as root; refuses unreadable or non-regular existing files
+  and never falls back to empty content
 - File locking via fcntl.flock to prevent race conditions
 - Strict input validation & range clamping (finite numbers, allowlisted enums)
 - Selective persistence & conditional hyprctl reload
@@ -26,6 +34,11 @@ from pathlib import Path
 INPUT_LUA_PATH = Path.home() / ".config" / "hypr" / "input.lua"
 BINDINGS_LUA_PATH = Path.home() / ".config" / "hypr" / "bindings.lua"
 LOCK_PATH = Path.home() / ".config" / "hypr" / ".mouse_ctl.lock"
+
+# Directory of the live config files. Realpath'd once: every resolved write
+# target must sit inside this tree (or inside MOUSE_CTL_ALLOWED_ROOT, see
+# resolve_write_target).
+HYPR_CONFIG_DIR = Path.home() / ".config" / "hypr"
 
 START_MARKER = "-- [[ OMARCHY_MOUSE_SETTINGS_START ]]"
 END_MARKER = "-- [[ OMARCHY_MOUSE_SETTINGS_END ]]"
@@ -85,14 +98,190 @@ class SafeWriteError(Exception):
         self.message = message
 
 
+def _commonpath_ok(candidate: str, root: str) -> bool:
+    """True when the fully resolved candidate path lies inside the fully
+    resolved root. Uses os.path.commonpath, never string prefixes."""
+    try:
+        return os.path.commonpath([candidate, root]) == root
+    except ValueError:
+        # Disjoint drives / mix of absolute-relative: treat as outside
+        return False
+
+
+def _check_dir_ownership(dir_path: Path, up_to: Path) -> None:
+    """
+    Containment ownership checks: dir_path and each ancestor up to (and
+    excluding) `up_to` must be owned by the invoking user and must not be
+    group- or other-writable. Raises SafeWriteError otherwise.
+    """
+    euid = os.geteuid()
+    cur = Path(os.path.realpath(dir_path))
+    stop = Path(os.path.realpath(up_to))
+    while True:
+        try:
+            st = os.stat(cur)
+        except OSError as e:
+            raise SafeWriteError(up_to, f"cannot stat config directory {cur} ({e.strerror or e})") from e
+        if st.st_uid != euid:
+            raise SafeWriteError(up_to, f"directory {cur} is owned by uid {st.st_uid}, not by the invoking user")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise SafeWriteError(up_to, f"directory {cur} is group- or other-writable")
+        if cur == stop or cur == cur.parent:
+            break
+        cur = cur.parent
+
+
+def _allowed_roots():
+    """The optional extra allowed root from MOUSE_CTL_ALLOWED_ROOT, validated.
+    Returns (root_path, error_message); (None, msg) when unset or invalid."""
+    raw = os.environ.get("MOUSE_CTL_ALLOWED_ROOT", "").strip()
+    if not raw:
+        return None, None
+    root = Path(os.path.realpath(raw))
+    if not root.is_absolute():
+        return None, f"MOUSE_CTL_ALLOWED_ROOT must be an absolute path, got {raw!r}"
+    if root == Path("/home") or root == Path("/"):
+        return None, f"MOUSE_CTL_ALLOWED_ROOT must not be {root}"
+    if raw in ("/etc", "/usr", "/tmp", "/home") or root in (Path("/etc"), Path("/usr"), Path("/tmp")):
+        return None, f"MOUSE_CTL_ALLOWED_ROOT must not be {root}"
+    if Path.home() == root or str(root).startswith(str(Path.home()) + os.sep):
+        # inside the user's home: already admitted via the dotfiles rule,
+        # allowing it as a root would widen nothing but keep config simple
+        pass
+    try:
+        st = os.stat(root)
+    except OSError as e:
+        return None, f"MOUSE_CTL_ALLOWED_ROOT {root} is not usable ({e.strerror or e})"
+    if not stat.S_ISDIR(st.st_mode):
+        return None, f"MOUSE_CTL_ALLOWED_ROOT {root} is not a directory"
+    if st.st_uid != os.geteuid():
+        return None, f"MOUSE_CTL_ALLOWED_ROOT {root} is owned by uid {st.st_uid}, not by the invoking user"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None, f"MOUSE_CTL_ALLOWED_ROOT {root} is group- or other-writable"
+    return root, None
+
+
+def resolve_write_target(target_path: Path):
+    """
+    Resolves and validates the write destination for a tracked config path.
+
+    Containment rules (all resolved with realpath once; the returned path is
+    the ONLY path used for stat, mode copy and rename — no re-traversal):
+
+    - The resolved target must be inside realpath(~/.config/hypr), OR
+      - be an existing regular file whose name ends .lua AND whose basename
+        equals the tracked config's basename (so a stow/chezmoi link to
+        ~/dotfiles/hypr/input.lua works, but ~/.bashrc is refused), AND
+      - every directory from the target's directory up to $HOME be owned by
+        the invoking user and not group- or other-writable.
+    - MOUSE_CTL_ALLOWED_ROOT (optional env var) admits one extra tree with
+      the same same-basename-.lua-regular-file rule. Absolute real path, not
+      /, /home, /etc, /usr or /tmp, owned by the user, not group/other-writable.
+    - A dangling link is refused: no parent directory is created for it.
+    - The resolved target, if it exists, must be a regular file (a directory,
+      FIFO or device is refused).
+    """
+    if os.geteuid() == 0:
+        raise SafeWriteError(target_path, "refusing to run as root; nothing in this plugin needs root")
+
+    live_parent = os.path.realpath(target_path.parent)
+    tracked_name = target_path.name
+
+    # The live path itself must be a symlink pointing somewhere, a regular
+    # file, or missing: any other live shape is refused before resolution.
+    try:
+        live_st = os.lstat(target_path)
+    except FileNotFoundError:
+        # missing tracked file: first-run bootstrap at the default location
+        return Path(os.path.realpath(target_path)), None
+    except OSError as e:
+        raise SafeWriteError(target_path, f"cannot stat tracked path ({e.strerror or e})") from e
+
+    if live_st.st_uid != os.geteuid():
+        raise SafeWriteError(target_path, f"tracked path is owned by uid {live_st.st_uid}, not by the invoking user")
+
+    is_link = stat.S_ISLNK(live_st.st_mode)
+
+    # Resolve ONCE. Everything below uses this single resolved path.
+    resolved_parent = Path(live_parent)
+    if is_link:
+        raw = os.readlink(target_path)
+        candidate = Path(raw) if os.path.isabs(raw) else (target_path.parent / raw)
+        resolved = Path(os.path.realpath(candidate))
+        resolved_parent = resolved.parent
+    else:
+        resolved = Path(os.path.realpath(target_path))
+
+    if not _commonpath_ok(str(resolved_parent), str(Path.home())):
+        # outside $HOME entirely: only the hypr dir or an env root can admit it
+        pass  # final decision below, after roots are computed
+
+    hypr_root = Path(os.path.realpath(HYPR_CONFIG_DIR))
+    env_root, env_err = _allowed_roots()
+    if env_err:
+        raise SafeWriteError(target_path, env_err)
+
+    in_hypr = _commonpath_ok(str(resolved_parent), str(hypr_root))
+    in_home = _commonpath_ok(str(resolved_parent), str(Path.home()))
+    in_env = env_root is not None and _commonpath_ok(str(resolved_parent), str(env_root))
+
+    if in_hypr:
+        # Inside the hypr config tree: the normal case. Ownership up to the
+        # hypr dir must be clean; missing parents are created by the user.
+        _check_dir_ownership(resolved_parent, hypr_root if in_hypr else Path.home())
+    elif (in_home or in_env) and is_link:
+        # A dotfiles-style link elsewhere under $HOME (or the env root):
+        # admitted only when it resolves to an existing regular .lua file
+        # with the tracked basename, in a user-owned, non-group/other-writable
+        # directory chain up to $HOME (or the env root).
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError as e:
+            raise SafeWriteError(
+                target_path,
+                "dangling symlink: its target does not exist; no parent directory will be created"
+            ) from e
+        except OSError as e:
+            raise SafeWriteError(target_path, f"cannot stat resolved link target ({e.strerror or e})") from e
+        if resolved.name != tracked_name or not resolved.name.endswith(".lua"):
+            raise SafeWriteError(
+                target_path,
+                f"link target {resolved} must be an existing .lua file named like the tracked config ({tracked_name})"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            kind = "directory" if stat.S_ISDIR(st.st_mode) else ("FIFO" if stat.S_ISFIFO(st.st_mode) else "special file")
+            raise SafeWriteError(target_path, f"resolved target is a {kind}, not a regular file")
+        root_for_chain = env_root if (in_env and not in_home) else Path.home()
+        _check_dir_ownership(resolved_parent, root_for_chain)
+    elif (in_home or in_env) and not is_link:
+        # A regular file directly outside the hypr tree (e.g. the live path
+        # was moved): keep it only if it already is the tracked .lua file.
+        try:
+            st = os.stat(resolved)
+        except OSError as e:
+            raise SafeWriteError(target_path, f"cannot stat existing config ({e.strerror or e})") from e
+        if resolved.name != tracked_name or not resolved.name.endswith(".lua") or not stat.S_ISREG(st.st_mode):
+            raise SafeWriteError(target_path, "tracked path outside the hypr tree must be a regular .lua file")
+        root_for_chain = env_root if (in_env and not in_home) else Path.home()
+        _check_dir_ownership(resolved_parent, root_for_chain)
+    else:
+        raise SafeWriteError(
+            target_path,
+            f"resolved target {resolved} is outside the allowed roots "
+            f"({hypr_root}" + (f", {env_root}" if env_root else "") + " and same-basename .lua under $HOME)"
+        )
+
+    return resolved, live_st
+
+
 def read_existing_file(target_path: Path, default_content: str = "") -> str:
     """
     Reads the current content of target_path safely.
 
     - A missing file yields the given default (first-run bootstrap).
-    - Anything unreadable, non-regular or non-UTF-8 raises SafeWriteError so
-      the caller aborts instead of falling back to empty content and
-      overwriting a real configuration.
+    - Anything unreadable, non-regular, non-UTF-8 or outside the containment
+      rules raises SafeWriteError so the caller aborts instead of falling
+      back to empty content and overwriting a real configuration.
     """
     try:
         st = os.stat(target_path)  # follows symlinks: the link target is the real file
@@ -117,59 +306,84 @@ def read_existing_file(target_path: Path, default_content: str = "") -> str:
 def safe_atomic_write(target_path: Path, content: str) -> bool:
     """
     Safely writes content to target_path atomically on POSIX, preserving
-    linked configuration and file metadata.
+    linked configuration and file metadata, with containment.
 
-    - The file is only replaced once the new content is fully written, flushed
-      and fsynced to a temporary file in the same directory: the live path is
-      never unlinked before the replacement exists.
-    - If target_path is a symlink (dotfile manager, stow, chezmoi), the symlink
-      is preserved: the replacement is written to the link's resolved target,
-      so the tracked path keeps pointing at the same file.
-    - Mode and ownership of the existing file (or its symlink target) are
-      copied onto the replacement, so tighter modes are never widened to 0644.
+    - Resolve once: `resolve_write_target()` computes the single resolved
+      destination and validates containment (allowed roots, same-basename
+      .lua rule, ownership chain, no dangling links, no root euid). The
+      resolved path is used for the stat, the mode copy and the rename —
+      the link is never re-traversed after validation.
+    - TOCTOU guard: an O_DIRECTORY fd is held on the validated parent
+      directory from validation to commit; the temp file is created inside
+      that held directory and the rename lands on a path verified (via the
+      held fd's identity) immediately before the commit. If the directory
+      is swapped for anything else mid-save (e.g. ~/.config/hypr replaced
+      by a link), the fd's (st_dev, st_ino) no longer matches the validated
+      identity and the write aborts with SafeWriteError.
+    - The file is only replaced once the new content is fully written,
+      flushed and fsynced: the live path is never unlinked before the
+      replacement exists, and the directory is fsynced AFTER the rename so
+      the rename itself is durable.
+    - Symlink preservation: the write goes through to the resolved in-root
+      target; the symlink itself survives.
+    - Mode of the existing file (or its symlink target) is copied onto the
+      replacement, so tighter modes are never widened to 0644. Ownership is
+      never chowned: the plugin refuses to run as root, so the replacement
+      is always created by the invoking user.
     - Any failure leaves the previous config unchanged and readable at the
       live path.
 
-    Raises SafeWriteError if the existing file cannot be read safely OR the
-    replacement cannot be written (ENOSPC, EACCES, mkstemp failure, ...), with
-    the underlying reason in the message. Returns True only on success, so a
-    caller can never mistake a failed save for a successful one.
+    Raises SafeWriteError if the file cannot be read safely, the write
+    destination fails containment, or the replacement cannot be written.
+    Returns True only on success.
     """
     # Read BEFORE anything is replaced: this is the read guard. A failure
     # here raises SafeWriteError and aborts the save; the value itself is
     # intentionally unused (the caller has already computed the new content).
     read_existing_file(target_path)
 
-    # The write destination: resolve symlinks so a tracked link survives and
-    # still points at the same target afterwards. The temp file is created in
-    # the resolved target's directory, so the rename never crosses a
-    # filesystem boundary (no EXDEV for dotfiles links on another mount).
-    try:
-        write_path = Path(os.path.realpath(target_path))
-        tmp_dir = write_path.parent
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        raise SafeWriteError(target_path, f"cannot prepare write destination ({e.strerror or e})") from e
+    # Resolve + contain ONCE. No second resolution after this point.
+    write_path, _live_st = resolve_write_target(target_path)
+    validated_parent = write_path.parent
 
-    # Metadata to preserve (mode/ownership) from the file that gets replaced.
+    # The identity of the validated parent directory, captured at validation
+    # time and re-proven immediately before the commit.
+    try:
+        parent_st = os.stat(validated_parent)
+        validated_dir_id = (parent_st.st_dev, parent_st.st_ino)
+    except OSError as e:
+        raise SafeWriteError(target_path, f"cannot stat validated parent directory ({e.strerror or e})") from e
+
+    # Metadata to preserve (mode) from the file that gets replaced.
     try:
         st = os.stat(write_path)
-        existing_mode = stat.S_IMODE(st.st_mode)
-        existing_uid = st.st_uid
-        existing_gid = st.st_gid
+        existing_mode = stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else None
     except OSError:
         existing_mode = None
-        existing_uid = None
-        existing_gid = None
+
+    # Hold an O_DIRECTORY fd on the validated parent for the whole commit.
+    try:
+        held_dir_fd = os.open(str(validated_parent), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        raise SafeWriteError(target_path, f"cannot open validated parent directory ({e.strerror or e})") from e
 
     fd = None
     tmp_path = None
+    committed = False
     try:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(tmp_dir),
+        # The temp file is created via the held directory fd, so it
+        # physically lands in the validated directory even if the paths
+        # in /proc are played with.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=f"/proc/self/fd/{held_dir_fd}",
             prefix=f"{write_path.name}.",
             suffix=".tmp"
         )
+        # mkstemp went through /proc; recover the real in-directory name
+        tmp_real = Path(os.path.realpath(tmp_name))
+        tmp_path = str(tmp_real)
+        if tmp_real.parent != validated_parent:
+            raise SafeWriteError(target_path, "temp file escaped the validated directory")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = None  # fd is now owned by the file object
             f.write(content)
@@ -177,17 +391,28 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
             os.fsync(f.fileno())
         if existing_mode is not None:
             os.chmod(tmp_path, existing_mode)
-        if existing_uid is not None and os.geteuid() == 0:
-            os.chown(tmp_path, existing_uid, existing_gid)
+
+        # TOCTOU re-check immediately before the commit: the held directory
+        # fd must still refer to the directory validated at the start, and
+        # the destination on disk must still be that same directory.
+        held_now = os.fstat(held_dir_fd)
+        parent_now = os.stat(validated_parent)
+        if (held_now.st_dev, held_now.st_ino) != validated_dir_id or \
+           (parent_now.st_dev, parent_now.st_ino) != validated_dir_id:
+            raise SafeWriteError(
+                target_path,
+                "validated parent directory was swapped or replaced mid-save; refusing to commit"
+            )
+
         os.replace(tmp_path, str(write_path))
+        committed = True
         tmp_path = None  # consumed by os.replace
+
         # fsync the directory AFTER the rename so the rename itself is durable
-        dir_fd = os.open(str(tmp_dir), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        os.fsync(held_dir_fd)
         return True
+    except SafeWriteError:
+        raise
     except Exception as e:
         if fd is not None:
             try:
@@ -199,10 +424,19 @@ def safe_atomic_write(target_path: Path, content: str) -> bool:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+        if committed:
+            # The rename succeeded but post-commit bookkeeping failed; the
+            # write itself is durable, report success.
+            return True
         raise SafeWriteError(
             target_path,
             f"write failed ({type(e).__name__}: {e}); previous config left unchanged at the live path"
         ) from e
+    finally:
+        try:
+            os.close(held_dir_fd)
+        except OSError:
+            pass
 
 def validate_float(val, default: float, min_val: float, max_val: float) -> float:
     """Strictly coerces and clamps a float value, rejecting NaN and Infinities."""

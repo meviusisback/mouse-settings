@@ -42,19 +42,25 @@ class Env:
 
     mouse_ctl.py resolves INPUT_LUA_PATH from $HOME at import time, so tests
     patch it (and the bindings path) to the sandbox and restore afterwards:
-    nothing in this suite may touch the real ~/.config.
+    nothing in this suite may touch the real ~/.config. The containment
+    rules are keyed on realpath(HYPR_CONFIG_DIR) and $HOME, so HYPR_CONFIG_DIR
+    is also pointed at the sandbox. Temp dirs live under $HOME so the
+    same-basename .lua dotfiles rule admits them.
     """
 
     def __init__(self):
-        self._tmp = tempfile.mkdtemp(prefix="mouse_ctl_test_")
-        self.config = Path(self._tmp) / "input.lua"
-        self._old_paths = (mouse_ctl.INPUT_LUA_PATH, mouse_ctl.BINDINGS_LUA_PATH, mouse_ctl.LOCK_PATH)
+        self._tmp = Path(tempfile.mkdtemp(prefix="mouse_ctl_test_", dir=Path.home()))
+        self.config = self._tmp / "input.lua"
+        self._old_paths = (mouse_ctl.INPUT_LUA_PATH, mouse_ctl.BINDINGS_LUA_PATH,
+                           mouse_ctl.LOCK_PATH, mouse_ctl.HYPR_CONFIG_DIR)
         mouse_ctl.INPUT_LUA_PATH = self.config
-        mouse_ctl.BINDINGS_LUA_PATH = Path(self._tmp) / "bindings.lua"
-        mouse_ctl.LOCK_PATH = Path(self._tmp) / ".mouse_ctl.lock"
+        mouse_ctl.BINDINGS_LUA_PATH = self._tmp / "bindings.lua"
+        mouse_ctl.LOCK_PATH = self._tmp / ".mouse_ctl.lock"
+        mouse_ctl.HYPR_CONFIG_DIR = self._tmp
 
     def cleanup(self):
-        mouse_ctl.INPUT_LUA_PATH, mouse_ctl.BINDINGS_LUA_PATH, mouse_ctl.LOCK_PATH = self._old_paths
+        (mouse_ctl.INPUT_LUA_PATH, mouse_ctl.BINDINGS_LUA_PATH,
+         mouse_ctl.LOCK_PATH, mouse_ctl.HYPR_CONFIG_DIR) = self._old_paths
         import shutil
         shutil.rmtree(self._tmp, ignore_errors=True)
 
