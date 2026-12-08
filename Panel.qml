@@ -7,6 +7,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "ActiveMark.js" as ActiveMark
 
 Panel {
   id: root
@@ -22,6 +23,30 @@ Panel {
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color accent: Commons.Color.accent
+
+  // Colours. The slot draws with the bar's own ink, never the theme text: the
+  // inherited Ui/WidgetButton.qml:12 default binds foreground to
+  // bar.barForeground, the one bar colour adapted to what the bar is drawn over
+  // (Ui/PluginBarApi.qml:15). This file only owns the state mark.
+  readonly property color barInk: bar ? bar.barForeground : Commons.Color.foreground
+  readonly property color barAccent: bar ? bar.urgent : Commons.Color.urgent
+
+  // What the slot is drawn on, as far as the facade can tell: only an opaque bar
+  // has a surface the plugin can name. A clear bar draws over the wallpaper and a
+  // glassy one blends with it, and Ui/PluginBarApi.qml exposes neither, so this
+  // stays transparent there and the mark keeps the ink. Copied with the
+  // derivation from ente-auth (BarWidget.qml:37-38 at 062144b): the surface rule
+  // is half the reference; ActiveMark.derive is the other half.
+  readonly property color barSurface:
+    bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
+
+  // The state mark: the theme's bar-active colour is chosen against the theme
+  // background, so on a pale bar it can sit under 4.5:1 and the selected widget
+  // is the one that vanishes. ActiveMark.derive keeps its hue where it clears and
+  // otherwise walks it toward the bar ink until it does. Source: ente-auth PR #5
+  // at 062144b, ActiveMark.js, copied verbatim.
+  readonly property color activeInk: ActiveMark.derive(root.barAccent, root.barInk, root.barSurface)
+  readonly property bool precisionActive: !!(root.status && root.status.accel_profile === "flat")
 
   property var status: ({
     devices: [],
@@ -304,13 +329,47 @@ Panel {
     bar: root.bar
     text: "󰍽"
     tooltipText: Model.getTooltipText(root.status)
-    active: root.status && root.status.accel_profile === "flat"
+    active: root.precisionActive
+    activeColor: root.activeInk
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) {
         root.toggleAccelMode()
       } else {
         root.toggle()
       }
+    }
+  }
+
+  // The bar's own open-panel mark (plugins/bar/Bar.qml:3344-3371): a rounded dash
+  // on the slot's inner edge, the vocabulary the bar already uses for a module
+  // whose panel is up. Same geometry, drawn in the derived mark colour — and it is
+  // a shape, so "Precision" still reads where the tint has to fall back to the bar
+  // ink (a clear or glassy bar, whose surface a plugin cannot sample).
+  Rectangle {
+    id: activeMarkDash
+
+    readonly property int inset: Style.space(2)
+
+    visible: opacity > 0
+    opacity: root.precisionActive ? 0.9 : 0
+    color: root.activeInk
+    radius: Math.min(width, height) / 2
+    width: root.bar && root.bar.vertical
+      ? Style.space(2)
+      : Math.max(Style.space(10), Math.round(root.width * 0.55))
+    height: root.bar && root.bar.vertical
+      ? Math.max(Style.space(10), Math.round(root.height * 0.55))
+      : Style.space(2)
+    x: root.bar && root.bar.vertical
+      ? (root.bar.position === "left" ? parent.width - width - inset : inset)
+      : Math.floor((parent.width - width) / 2)
+    y: root.bar && root.bar.vertical
+      ? Math.floor((parent.height - height) / 2)
+      : (root.bar && root.bar.position === "top" ? parent.height - height - inset : inset)
+    z: 50
+
+    Behavior on opacity {
+      NumberAnimation { duration: Style.duration(120) }
     }
   }
 
