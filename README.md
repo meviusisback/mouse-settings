@@ -45,7 +45,7 @@ Click the bar icon (`󰍽`, highlighted when Precision/Flat is active; tooltip s
 
 Shell IPC:
 
-**The Precision highlight is measured where it is drawn.** The bar icon's active mark is the theme's bar-active colour solved against the bar's own surface: when that colour would sit under 4.5:1 there (a pale bar, a theme whose active colour is close to its bar), it is mixed toward the bar's ink until it clears, keeping its hue. On a clear or glassy bar a plugin cannot sample what is really behind the bar, so the mark stays the bar's ink and a dash under the icon carries the state as a shape — the bar's own open-panel mark. Nothing is hard-coded, so the mark follows every theme.
+**The Precision highlight is measured where it is drawn.** The bar icon's active mark is the theme's bar-active colour solved against the bar's own surface: when that colour would sit under 4.5:1 there (a pale bar, a theme whose active colour is close to its bar), it is mixed toward the bar's ink until it clears, keeping its hue. On a clear bar — one the bar reports as see-through, or whose fill alpha is below 0.99 — a plugin cannot sample what is really behind the bar, so the mark stays the bar's ink and a dash under the icon carries the state as a shape: the bar's own open-panel mark. The plugin cannot detect a glassy bar at all, because the bar reports it as opaque; there the mark is solved against the theme's bar colour and can be off over the blurred wallpaper, and the bar's own ink has the same blind spot. Nothing is hard-coded, so the mark follows every theme.
 
 ```bash
 omarchy-shell meviusisback.mouse-settings toggle        # popup open/close
