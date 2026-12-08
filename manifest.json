@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "meviusisback.mouse-settings",
   "name": "Mouse & Pointer",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "author": "meviusisback",
   "license": "MIT",
   "description": "Graphical mouse & pointer configuration tool for Omarchy: cursor speed, precision/flat acceleration, natural scroll, left-handed mode, button remapping, synthetic button presses (ydotool), and mouse battery display.",
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Mouse & Pointer",
-    "description": "Graphical mouse, cursor and pointer settings.",
+    "description": "Graphical mouse, cursor and pointer settings, with the active mode highlighted legibly on the bar.",
     "category": "Hardware",
     "allowMultiple": false,
     "defaults": {

@@ -19,7 +19,7 @@ Mouse feel lives in Hyprland config files most people never want to hand-edit �
 ## Features
 
 - **Zero restart required** — changes apply instantly to Hyprland via runtime evaluation and persist across reboots.
-- **One-click precision mode** — switch instantly between raw 1:1 flat input (gaming, CAD, pixel work) and dynamic acceleration, via the panel cards, a right-click on the top bar icon, or IPC.
+- **One-click precision mode** — switch instantly between raw 1:1 flat input (gaming, CAD, pixel work) and dynamic acceleration, via the panel cards, a right-click on the top bar icon, or IPC. The bar icon's active highlight is solved against the bar's own surface, so Precision mode stays visible on a light bar as well as a dark one.
 - **Customizable button remapping** — rebind side buttons and middle click to productivity actions (workspace switching, terminal launch, window management, move/resize, …); Super + drag and Super + wheel gestures configurable too.
 - **Multiplier & natural scrolling** — scroll sensitivity from `0.2x` to `8.0x`, plus natural (touchpad/macOS-style) direction toggle.
 - **Middle-button drag to scroll** — hold the middle button and move the mouse to scroll; applies immediately and persists across logins. While active, the middle button is reserved for drag-scrolling (middle-click paste/close-tab won't fire); Reset Defaults disables it. Turning it off reloads Hyprland to restore the device default.
@@ -44,6 +44,8 @@ omarchy plugin add https://github.com/meviusisback/mouse-settings --enable
 Click the bar icon (`󰍽`, highlighted when Precision/Flat is active; tooltip shows device, profile and speed) to toggle the settings card; **right-click** flips instantly between Precision (Flat 1:1) and Dynamic acceleration.
 
 Shell IPC:
+
+**The Precision highlight is measured where it is drawn.** The bar icon's active mark is the theme's bar-active colour solved against the bar's own surface: when that colour would sit under 4.5:1 there (a pale bar, a theme whose active colour is close to its bar), it is mixed toward the bar's ink until it clears, keeping its hue. On a clear bar — one the bar reports as see-through, or whose fill alpha is below 0.99 — a plugin cannot sample what is really behind the bar, so the mark stays the bar's ink and a dash under the icon carries the state as a shape: the bar's own open-panel mark. The plugin cannot detect a glassy bar at all, because the bar reports it as opaque; there the mark is solved against the theme's bar colour and can be off over the blurred wallpaper, and the bar's own ink has the same blind spot. Nothing is hard-coded, so the mark follows every theme.
 
 ```bash
 omarchy-shell meviusisback.mouse-settings toggle        # popup open/close
