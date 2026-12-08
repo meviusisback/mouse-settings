@@ -31,12 +31,16 @@ Panel {
   readonly property color barInk: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color barAccent: bar ? bar.urgent : Commons.Color.urgent
 
-  // What the slot is drawn on, as far as the facade can tell: only an opaque bar
-  // has a surface the plugin can name. A clear bar draws over the wallpaper and a
-  // glassy one blends with it, and Ui/PluginBarApi.qml exposes neither, so this
-  // stays transparent there and the mark keeps the ink. Copied with the
-  // derivation from ente-auth (BarWidget.qml:37-38 at 062144b): the surface rule
-  // is half the reference; ActiveMark.derive is the other half.
+  // What the slot is drawn on, as far as the facade can tell. Two cases hide
+  // here and they are not one. A CLEAR bar is detectable — the shell sets
+  // transparent for background "none" (plugins/bar/Bar.qml:841), or a fill is
+  // configured below full alpha — and leaves no nameable surface, so the mark
+  // keeps the ink. A GLASSY bar is not detectable at all: Bar.qml:845 keeps it a
+  // separate flag and :126/:2172 paint it at min(alpha, 0.35) while the facade
+  // still reports the theme's opaque background, so the tint is computed against
+  // a colour the bar never paints. Copied with the derivation from ente-auth
+  // (BarWidget.qml:37-38 at 062144b): the surface rule is half the reference;
+  // ActiveMark.derive is the other half.
   readonly property color barSurface:
     bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
 
@@ -343,8 +347,9 @@ Panel {
   // The bar's own open-panel mark (plugins/bar/Bar.qml:3344-3371): a rounded dash
   // on the slot's inner edge, the vocabulary the bar already uses for a module
   // whose panel is up. Same geometry, drawn in the derived mark colour — and it is
-  // a shape, so "Precision" still reads where the tint has to fall back to the bar
-  // ink (a clear or glassy bar, whose surface a plugin cannot sample).
+  // a shape, so "Precision" still reads where colour cannot carry it: on a clear
+  // bar the mark keeps the bar ink, and on a glassy one the tint is computed
+  // against a colour the bar never paints.
   Rectangle {
     id: activeMarkDash
 
