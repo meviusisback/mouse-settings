@@ -50,7 +50,15 @@ Panel {
   // otherwise walks it toward the bar ink until it does. Source: ente-auth PR #5
   // at 062144b, ActiveMark.js, copied verbatim.
   readonly property color activeInk: ActiveMark.derive(root.barAccent, root.barInk, root.barSurface)
-  readonly property bool precisionActive: !!(root.status && root.status.accel_profile === "flat")
+  // The bar's Precision mark follows Hyprland's own accel_profile, read by
+  // accelProbeProc below with a ~6 ms `hyprctl getoption`, not the panel's
+  // status poll (which now runs only while the popup is up). A profile changed
+  // outside the popup — the documented `mouse_ctl.py toggle-accel` and
+  // `apply` CLI paths — still flips the mark within one 3 s tick, which is what
+  // the old always-on status poll gave it. Seeded from the startup status so
+  // the mark is right before the first probe returns.
+  property string barAccelProfile: (root.status && root.status.accel_profile) ? root.status.accel_profile : "adaptive"
+  readonly property bool precisionActive: barAccelProfile === "flat"
 
   property var status: ({
     devices: [],
@@ -165,12 +173,12 @@ Panel {
   // battery device), tens of thousands of short-lived processes a day. That is
   // what made a rare race inside upower's own shutdown reachable (one occurrence
   // seen: SIGABRT in exit() while its GDBus thread was still in fclose()).
-  // Everything the poll feeds — device list, settings, battery — is shown only
-  // inside the popup; the bar slot draws the icon, the precision mark and a
-  // tooltip, and the tooltip's own wording lives in Model.js. The popup's
-  // controls work on the status they hold, so polling only while opened loses
-  // nothing on screen; the tooltip shows the reading from the last poll (shell
-  // start, the last time the panel was open, or the last applied change).
+  // Everything the status poll feeds — device list, settings, battery — is
+  // shown inside the popup. The bar slot draws the icon, the Precision mark
+  // (kept fresh by accelProbeProc, not by this poll) and a tooltip whose
+  // wording lives in Model.js; the tooltip shows the reading from the last
+  // status poll (shell start, the last time the panel was open, or the last
+  // change applied from the panel).
   Timer {
     interval: 3000
     running: root.opened
@@ -180,6 +188,37 @@ Panel {
 
   onOpenedChanged: {
     if (opened) root.fetchStatus()
+  }
+
+  // Keeps the always-visible Precision mark in step with Hyprland while the
+  // popup is closed: one tiny hyprctl read per tick instead of a python3 +
+  // upower status poll. Errors leave the previous reading in place.
+  Timer {
+    interval: 3000
+    running: true
+    repeat: true
+    onTriggered: {
+      if (!accelProbeProc.running) accelProbeProc.running = true
+    }
+  }
+
+  Process {
+    id: accelProbeProc
+    command: ["hyprctl", "getoption", "input:accel_profile", "-j"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var option = null
+        try {
+          option = JSON.parse(text || "")
+        } catch (e) {
+          option = null
+        }
+        // A transient hyprctl failure leaves the previous reading in place.
+        if (option && typeof option.str === "string" && option.str !== "")
+          root.barAccelProfile = option.str
+      }
+    }
   }
 
   IpcHandler {
@@ -230,6 +269,9 @@ Panel {
         } catch (e) {
           root.noteError({ error: "no valid response from backend" })
         }
+        // Reconcile the optimistic root.status write in applySettings with what
+        // the backend and Hyprland actually hold now that the save finished.
+        root.fetchStatus()
         clearNoteTimer.restart()
       }
     }
