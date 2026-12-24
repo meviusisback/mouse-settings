@@ -158,12 +158,28 @@ Panel {
     configEditorProc.running = true
   }
 
-  // Periodic poll & initial query
+  // Poll while the popup is up, and refresh the moment it opens.
+  //
+  // The poll used to run non-stop, every 3 s, whether or not anyone could see
+  // it: each tick spawns python3 and then `upower -e` (plus `upower -i` per
+  // battery device), tens of thousands of short-lived processes a day. That is
+  // what made a rare race inside upower's own shutdown reachable (one occurrence
+  // seen: SIGABRT in exit() while its GDBus thread was still in fclose()).
+  // Everything the poll feeds — device list, settings, battery — is shown only
+  // inside the popup; the bar slot draws the icon, the precision mark and a
+  // tooltip, and the tooltip's own wording lives in Model.js. The popup's
+  // controls work on the status they hold, so polling only while opened loses
+  // nothing on screen; the tooltip shows the reading from the last poll (shell
+  // start, the last time the panel was open, or the last applied change).
   Timer {
     interval: 3000
-    running: true
+    running: root.opened
     repeat: true
     onTriggered: root.fetchStatus()
+  }
+
+  onOpenedChanged: {
+    if (opened) root.fetchStatus()
   }
 
   IpcHandler {

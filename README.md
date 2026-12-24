@@ -26,7 +26,7 @@ Mouse feel lives in Hyprland config files most people never want to hand-edit �
 - **Hardened writes** — atomic writes (`os.replace` + `fsync`), an advisory `fcntl.flock` that serialises cooperating writers when it can be taken (if the lock cannot be acquired the write still proceeds), contained write-through to a symlink's resolved target (allowed roots, same-basename `.lua` rule, ownership chain, refuses root), strict parameter allowlists.
 - **Live input verification** — interactive test canvas confirms button presses, side keys and scroll direction immediately.
 - **Simulate any button press** — emit real synthetic presses of Left, Right, Middle (274), Side Back (275) or Side Forward (276) from the Buttons tab or the CLI, to test remaps and Hyprland binds without the physical buttons (powered by `ydotool`).
-- **Mouse battery indicator** — remaining percentage of your wireless mouse in the panel header and tooltip (via `upower`); hidden automatically when the mouse reports no battery.
+- **Mouse battery indicator** — remaining percentage of your wireless mouse in the panel header and tooltip (via `upower`); hidden automatically when the mouse reports no battery. The status is polled while the panel is open (and once at shell startup, and after each change you apply), so the tooltip shows the reading from the last time the panel was open.
 - **Smart device detection** — identifies your actual mouse even when keyboards and virtual devices appear in Hyprland's pointer list.
 
 ## Install
