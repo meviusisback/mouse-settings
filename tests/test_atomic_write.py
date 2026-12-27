@@ -471,6 +471,31 @@ def test_cli_reset_defaults_write_failure_refuses(env):
 
 
 @make_env
+def test_cli_apply_partial_mapping_preserves_other_keys(env):
+    """A single-key mapping edit (what the panel sends) must merge into the
+    freshly read bindings file and preserve unrelated mappings changed while
+    the panel was closed."""
+    seeded = dict(mouse_ctl.DEFAULT_BUTTON_MAPPINGS)
+    seeded.update({
+        "side_back": "menu",
+        "side_forward": "terminal",
+        "middle_click": "close_window",
+    })
+    mouse_ctl.persist_to_bindings_lua(seeded)
+    with HyprctlSpy() as spy:
+        code, stdout = _run_cli(
+            ["apply", "--json-data", '{"button_mappings":{"side_back":"prev_window"}}']
+        )
+    assert code in (0, None), f"apply should succeed (got exit {code}): {stdout}"
+    payload = json.loads(stdout)
+    assert payload.get("success") is True, payload
+    saved = mouse_ctl.read_saved_button_mappings()
+    assert saved["side_back"] == "prev_window", "edited key must change"
+    assert saved["side_forward"] == "terminal", "unrelated side_forward change must survive"
+    assert saved["middle_click"] == "close_window", "unrelated middle_click change must survive"
+
+
+@make_env
 def test_cli_apply_readonly_dir_refuses(env):
     """apply with the config directory read-only: the save must be refused
     (non-zero exit, JSON error), the file unchanged, no hyprctl call.
