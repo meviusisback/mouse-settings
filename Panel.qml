@@ -109,18 +109,31 @@ Panel {
   }
 
   function updateButtonMapping(key, nextVal) {
-    var mappings = {}
-    if (root.status && root.status.button_mappings) {
-      for (var k in root.status.button_mappings) mappings[k] = root.status.button_mappings[k]
-    }
-    mappings[key] = nextVal
-    root.applySettings({ button_mappings: mappings })
+    // Send only the edited key. The backend merges it into the freshly read
+    // bindings file under its lock, so stale cached mappings from before the
+    // panel opened cannot revert unrelated changes made while it was closed.
+    var change = {}
+    change[key] = nextVal
+    root.applySettings({ button_mappings: change })
   }
 
   function applySettings(newValues) {
     var updated = {}
     for (var k in root.status) updated[k] = root.status[k]
-    for (var n in newValues) updated[n] = newValues[n]
+    for (var n in newValues) {
+      if (n === "button_mappings" && newValues[n] && typeof newValues[n] === "object") {
+        // Optimistically merge a partial mapping edit; the backend status
+        // refresh after the save confirms the other cached mappings.
+        var merged = {}
+        if (root.status && root.status.button_mappings) {
+          for (var m in root.status.button_mappings) merged[m] = root.status.button_mappings[m]
+        }
+        for (var changed in newValues[n]) merged[changed] = newValues[n][changed]
+        updated[n] = merged
+      } else {
+        updated[n] = newValues[n]
+      }
+    }
     root.status = updated
     root.isSaving = true
     applyProc.command = ["python3", root.scriptPath(), "apply", "--json-data", JSON.stringify(newValues)]

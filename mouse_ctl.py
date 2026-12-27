@@ -1213,7 +1213,7 @@ def main():
                         for btn, act in payload["button_mappings"].items():
                             if btn in ALLOWED_BUTTON_ACTIONS:
                                 current["button_mappings"][btn] = validate_button_mapping(btn, act)
-                        has_bindings_change = True
+                                has_bindings_change = True
 
                 except Exception as e:
                     print(json.dumps({"success": False, "error": f"Invalid JSON: {e}"}))
